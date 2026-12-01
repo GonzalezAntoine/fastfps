@@ -1,0 +1,461 @@
+//! Menu principal / pause et écran des paramètres.
+
+use fastfps_engine::prelude::*;
+use fastfps_engine::ui::Theme;
+
+use crate::settings::{
+    bind_label, is_bindable, is_bindable_button, Action, Bind, Settings, CROSSHAIR_COLORS,
+    DETAIL_LEVELS, FPS_LIMITS, VIEW_DISTANCES,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    /// En jeu : pas de menu.
+    Hidden,
+    Main,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Controls,
+    Keys,
+    Graphics,
+    Performance,
+}
+
+const TABS: [(Tab, &str); 4] = [
+    (Tab::Controls, "Souris"),
+    (Tab::Keys, "Touches"),
+    (Tab::Graphics, "Graphismes"),
+    (Tab::Performance, "Performances"),
+];
+
+#[derive(Default)]
+pub struct MenuResult {
+    pub resume: bool,
+    pub quit: bool,
+    /// Un réglage a changé : il faut l'appliquer.
+    pub changed: bool,
+}
+
+pub struct Menu {
+    pub screen: Screen,
+    tab: Tab,
+    ui: UiState,
+    capturing: Option<Action>,
+    capture_armed: bool,
+    /// La partie a commencé (« Reprendre » au lieu de « Jouer »).
+    pub started: bool,
+}
+
+/// Infos affichées dans l'onglet Performances.
+pub struct PerfInfo {
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub stats: RenderStats,
+    pub msaa_options: Vec<u32>,
+}
+
+impl Menu {
+    pub fn new() -> Self {
+        Self {
+            screen: Screen::Main,
+            tab: Tab::Controls,
+            ui: UiState::default(),
+            capturing: None,
+            capture_armed: false,
+            started: false,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.screen != Screen::Hidden
+    }
+
+    pub fn open(&mut self) {
+        self.screen = Screen::Main;
+        self.capturing = None;
+    }
+
+    /// Ouvre directement un onglet des paramètres (0..=3).
+    pub fn open_settings(&mut self, tab: usize) {
+        self.screen = Screen::Settings;
+        self.tab = TABS[tab.min(TABS.len() - 1)].0;
+    }
+
+    /// Gestion de la touche Échap quand le menu est ouvert.
+    fn back(&mut self, settings: &Settings, result: &mut MenuResult) {
+        if self.capturing.take().is_some() {
+            return;
+        }
+        match self.screen {
+            Screen::Settings => {
+                settings.save();
+                self.screen = Screen::Main;
+            }
+            Screen::Main if self.started => result.resume = true,
+            _ => {}
+        }
+    }
+
+    pub fn draw(&mut self, input: &Input, frame: &mut Frame, settings: &mut Settings, perf: &PerfInfo) -> MenuResult {
+        let mut result = MenuResult::default();
+
+        // Assignation d'une touche en cours ?
+        if let Some(action) = self.capturing {
+            if self.capture_armed {
+                if input.key_pressed(KeyCode::Escape) {
+                    self.capturing = None;
+                } else if let Some(k) = input.pressed_keys().find(|k| is_bindable(*k)) {
+                    settings.set_bind(action, Bind::Key(k));
+                    self.capturing = None;
+                    result.changed = true;
+                } else if let Some(b) = input.pressed_buttons().find(|b| is_bindable_button(*b)) {
+                    settings.set_bind(action, Bind::Mouse(b));
+                    self.capturing = None;
+                    result.changed = true;
+                }
+            }
+            self.capture_armed = true;
+        } else if input.key_pressed(KeyCode::Escape) {
+            self.back(settings, &mut result);
+        }
+
+        let mut ui = Ui::new(&mut self.ui, input, frame);
+        ui.theme = theme();
+        let screen = ui.screen();
+        ui.rect(Rect::new(0.0, 0.0, screen.x, screen.y), Color::hex(0x0a0204).with_alpha(0.55));
+
+        match self.screen {
+            Screen::Hidden => {}
+            Screen::Main => {
+                let (resume, settings_clicked, quit) = draw_main(&mut ui, self.started, input, settings);
+                if resume {
+                    result.resume = true;
+                }
+                if settings_clicked {
+                    self.screen = Screen::Settings;
+                }
+                if quit {
+                    settings.save();
+                    result.quit = true;
+                }
+            }
+            Screen::Settings => {
+                let mut tab = self.tab;
+                let mut capturing = self.capturing;
+                let back = draw_settings(&mut ui, &mut tab, &mut capturing, input, settings, perf, &mut result);
+                self.tab = tab;
+                if capturing != self.capturing {
+                    self.capturing = capturing;
+                    self.capture_armed = false;
+                }
+                if back {
+                    settings.save();
+                    self.screen = Screen::Main;
+                }
+            }
+        }
+        result
+    }
+}
+
+fn draw_main(ui: &mut Ui, started: bool, input: &Input, settings: &Settings) -> (bool, bool, bool) {
+    let x = ui.px(90.0);
+    let mut y = ui.px(150.0);
+    let title = ui.font(9.0);
+    ui.frame.text_shadowed(x, y, title, ui.theme.accent, "FastFPS");
+    y += Frame::text_height(title) + ui.px(14.0);
+    let sub = ui.font(2.0);
+    ui.frame.text_shadowed(x + ui.px(4.0), y, sub, ui.theme.text, "Sous l'eclipse");
+    y += ui.px(60.0);
+
+    let (w, h, gap) = (ui.px(300.0), ui.px(50.0), ui.px(12.0));
+    let resume = ui.button(Rect::new(x, y, w, h), if started { "Reprendre" } else { "Jouer" });
+    y += h + gap;
+    let open_settings = ui.button(Rect::new(x, y, w, h), "Parametres");
+    y += h + gap;
+    let quit = ui.button(Rect::new(x, y, w, h), "Quitter");
+
+    // Rappel des commandes.
+    let l = |a: Action| bind_label(input, settings.bind(a));
+    let help = format!(
+        "{}{}{}{} : bouger    {} : sauter (x2 en l'air, wall jump)\n\
+         {} : sprint    {} : glissade (en courant)\n\
+         {} : dash    {} : flash    {} : tirer\n\
+         Cours le long d'un mur pour faire un wall run.\n\
+         Saute contre un rebord en avancant pour l'escalader.",
+        l(Action::Forward),
+        l(Action::Left),
+        l(Action::Back),
+        l(Action::Right),
+        l(Action::Jump),
+        l(Action::Sprint),
+        l(Action::Crouch),
+        l(Action::Dash),
+        l(Action::Flash),
+        l(Action::Fire),
+    );
+    let size = ui.font(2.0);
+    let lines = help.lines().count() as f32;
+    let hy = ui.screen().y - ui.px(50.0) - lines * 9.0 * size;
+    let pad = ui.px(14.0);
+    let box_w = Frame::text_width(&help, size) + 2.0 * pad;
+    let box_h = lines * 9.0 * size + 2.0 * pad - 2.0 * size;
+    ui.panel(Rect::new(x - pad, hy - pad, box_w, box_h));
+    ui.text(x, hy, size, ui.theme.text, &help);
+    (resume, open_settings, quit)
+}
+
+/// Découpe une ligne de réglage en (libellé, widget).
+fn row(content: Rect, i: usize, row_h: f32, gap: f32, widget_w: f32) -> (Rect, Rect) {
+    let y = content.y + i as f32 * (row_h + gap);
+    let r = Rect::new(content.x, y, content.w, row_h);
+    (r.left(content.w - widget_w), r.right(widget_w))
+}
+
+fn draw_settings(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    capturing: &mut Option<Action>,
+    input: &Input,
+    s: &mut Settings,
+    perf: &PerfInfo,
+    result: &mut MenuResult,
+) -> bool {
+    let screen = ui.screen();
+    let w = ui.px(900.0).min(screen.x - ui.px(20.0));
+    let h = ui.px(660.0).min(screen.y - ui.px(20.0));
+    let panel = Rect::centered(screen * 0.5, w, h);
+    ui.panel(panel);
+
+    let pad = ui.px(24.0);
+    let title = ui.font(4.0);
+    ui.text(panel.x + pad, panel.y + pad, title, ui.theme.text, "Parametres");
+
+    // Onglets
+    let tabs_y = panel.y + pad + Frame::text_height(title) + ui.px(18.0);
+    let tab_w = (panel.w - 2.0 * pad) / TABS.len() as f32;
+    let tab_h = ui.px(40.0);
+    for (i, (t, name)) in TABS.iter().enumerate() {
+        let r = Rect::new(panel.x + pad + i as f32 * tab_w, tabs_y, tab_w, tab_h);
+        if ui.tab(r, name, *tab == *t) {
+            *tab = *t;
+            *capturing = None;
+        }
+    }
+    let sep = ui.px(1.0).max(1.0);
+    ui.rect(Rect::new(panel.x + pad, tabs_y + tab_h, panel.w - 2.0 * pad, sep), ui.theme.border);
+
+    let footer_h = ui.px(46.0);
+    let content = Rect::new(
+        panel.x + pad,
+        tabs_y + tab_h + ui.px(18.0),
+        panel.w - 2.0 * pad,
+        panel.h - (tabs_y - panel.y) - tab_h - ui.px(18.0) - footer_h - 2.0 * pad,
+    );
+    let (row_h, gap, widget_w) = (ui.px(34.0), ui.px(6.0), ui.px(360.0));
+    let label_size = ui.font(2.0);
+    let row = |i: usize| row(content, i, row_h, gap, widget_w);
+    let mut changed = false;
+
+    macro_rules! label {
+        ($r:expr, $t:expr) => {
+            ui.label($r, $t, label_size, ui.theme.text, Align::Left)
+        };
+    }
+
+    match *tab {
+        Tab::Controls => {
+            let (l, r) = row(0);
+            label!(l, "Sensibilite de la souris");
+            let text = format!("{:.2}", s.sensitivity);
+            changed |= ui.slider(1, r, &mut s.sensitivity, 0.05, 5.0, 0.05, &text);
+            let (l, r) = row(1);
+            label!(l, "Inverser l'axe vertical");
+            changed |= ui.toggle(r, &mut s.invert_y);
+            let (l, r) = row(2);
+            label!(l, "Taille du reticule");
+            let text = format!("{:.1}", s.crosshair_size);
+            changed |= ui.slider(2, r, &mut s.crosshair_size, 0.5, 3.0, 0.1, &text);
+            let (l, r) = row(3);
+            label!(l, "Couleur du reticule");
+            let names: Vec<&str> = CROSSHAIR_COLORS.iter().map(|(n, _)| *n).collect();
+            changed |= ui.choice(r, &names, &mut s.crosshair_color);
+
+            // Aperçu du réticule
+            let (l, _) = row(5);
+            let c = Vec2::new(content.x + content.w - widget_w * 0.5, l.center().y + ui.px(20.0));
+            ui.rect(Rect::centered(c, ui.px(140.0), ui.px(90.0)), Color::hex(0x5e140e));
+            draw_crosshair(ui.frame, c, s, 0.0, false);
+            label!(Rect::new(l.x, l.y, l.w, row_h * 2.0), "Apercu");
+        }
+        Tab::Keys => {
+            for (i, a) in Action::ALL.iter().enumerate() {
+                let (l, r) = row(i);
+                label!(l, a.label());
+                let text = if *capturing == Some(*a) {
+                    "Appuie sur une touche...".to_string()
+                } else {
+                    bind_label(input, s.bind(*a))
+                };
+                if ui.button(r, &text) {
+                    *capturing = Some(*a);
+                }
+                if *capturing == Some(*a) {
+                    let t = ui.px(2.0).max(1.0);
+                    ui.border(r, t, ui.theme.accent);
+                }
+            }
+        }
+        Tab::Graphics => {
+            let (l, r) = row(0);
+            label!(l, "Champ de vision");
+            let text = format!("{:.0}°", s.fov);
+            changed |= ui.slider(3, r, &mut s.fov, 60.0, 120.0, 1.0, &text);
+            let (l, r) = row(1);
+            label!(l, "Anti-aliasing (MSAA)");
+            let names: Vec<String> =
+                perf.msaa_options.iter().map(|n| if *n <= 1 { "Desactive".into() } else { format!("{n}x") }).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut idx = perf.msaa_options.iter().position(|n| *n == s.msaa).unwrap_or(0);
+            if ui.choice(r, &refs, &mut idx) {
+                s.msaa = perf.msaa_options[idx];
+                changed = true;
+            }
+            let (l, r) = row(2);
+            label!(l, "Distance d'affichage");
+            let names: Vec<&str> = VIEW_DISTANCES.iter().map(|(n, _, _)| *n).collect();
+            changed |= ui.choice(r, &names, &mut s.view_distance);
+            let (l, r) = row(3);
+            label!(l, "Details du decor");
+            changed |= ui.choice(r, &DETAIL_LEVELS, &mut s.detail);
+            let (l, r) = row(4);
+            label!(l, "Plein ecran");
+            changed |= ui.toggle(r, &mut s.fullscreen);
+            let (l, r) = row(5);
+            label!(l, "Afficher l'arme");
+            changed |= ui.toggle(r, &mut s.show_weapon);
+            let (l, r) = row(6);
+            label!(l, "Balancement de la vue");
+            changed |= ui.toggle(r, &mut s.head_bob);
+            let (l, r) = row(7);
+            label!(l, "FOV dynamique (sprint, dash)");
+            changed |= ui.toggle(r, &mut s.dynamic_fov);
+            let (l, r) = row(8);
+            label!(l, "Inclinaison en wall run");
+            changed |= ui.toggle(r, &mut s.camera_tilt);
+        }
+        Tab::Performance => {
+            let (l, r) = row(0);
+            label!(l, "Synchronisation verticale");
+            changed |= ui.toggle(r, &mut s.vsync);
+            let (l, r) = row(1);
+            label!(l, "Images par seconde max");
+            let names: Vec<String> =
+                FPS_LIMITS.iter().map(|n| if *n == 0 { "Illimite".into() } else { n.to_string() }).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut idx = FPS_LIMITS.iter().position(|n| *n == s.fps_limit).unwrap_or(0);
+            if ui.choice(r, &refs, &mut idx) {
+                s.fps_limit = FPS_LIMITS[idx];
+                changed = true;
+            }
+            let (l, r) = row(2);
+            label!(l, "Afficher les FPS");
+            changed |= ui.toggle(r, &mut s.show_fps);
+            let (l, r) = row(3);
+            label!(l, "Afficher la vitesse");
+            changed |= ui.toggle(r, &mut s.show_speed);
+
+            let (l, _) = row(5);
+            let info = format!(
+                "{:.0} FPS  ({:.2} ms par image)\n\
+                 {} appels de dessin, {} objets affiches, {} hors champ\n\
+                 {} triangles",
+                perf.fps,
+                perf.frame_ms,
+                perf.stats.draw_calls,
+                perf.stats.instances,
+                perf.stats.culled,
+                perf.stats.triangles,
+            );
+            ui.text(l.x, l.y, label_size, ui.theme.text_dim, &info);
+            if s.vsync && s.fps_limit == 0 {
+                let (l, _) = row(8);
+                ui.text(l.x, l.y, label_size, ui.theme.text_dim, "La VSync limite les FPS a la frequence de l'ecran.");
+            }
+        }
+    }
+
+    // Pied de page
+    let fy = panel.y + panel.h - pad - footer_h;
+    let bw = ui.px(220.0);
+    let back = ui.button(Rect::new(panel.x + panel.w - pad - bw, fy, bw, footer_h), "Retour");
+    if ui.button(Rect::new(panel.x + pad, fy, bw, footer_h), "Par defaut") {
+        let d = Settings::default();
+        match *tab {
+            Tab::Controls => {
+                s.sensitivity = d.sensitivity;
+                s.invert_y = d.invert_y;
+                s.crosshair_size = d.crosshair_size;
+                s.crosshair_color = d.crosshair_color;
+            }
+            Tab::Keys => s.reset_binds(),
+            Tab::Graphics => {
+                s.fov = d.fov;
+                s.msaa = d.msaa;
+                s.view_distance = d.view_distance;
+                s.detail = d.detail;
+                s.fullscreen = d.fullscreen;
+                s.show_weapon = d.show_weapon;
+                s.head_bob = d.head_bob;
+                s.dynamic_fov = d.dynamic_fov;
+                s.camera_tilt = d.camera_tilt;
+            }
+            Tab::Performance => {
+                s.vsync = d.vsync;
+                s.fps_limit = d.fps_limit;
+                s.show_fps = d.show_fps;
+                s.show_speed = d.show_speed;
+            }
+        }
+        changed = true;
+    }
+    result.changed |= changed;
+    back
+}
+
+/// Réticule (partagé avec le HUD pour l'aperçu).
+pub fn draw_crosshair(frame: &mut Frame, c: Vec2, s: &Settings, spread: f32, hit: bool) {
+    let k = s.crosshair_size * (frame.screen_size().y / 720.0).max(0.75);
+    let color = if hit {
+        Color::hex(0xff4040)
+    } else {
+        Color::hex(CROSSHAIR_COLORS[s.crosshair_color.min(CROSSHAIR_COLORS.len() - 1)].1).with_alpha(0.95)
+    };
+    let gap = (if hit { 7.0 } else { 5.0 } + spread) * k;
+    let (len, th) = ((8.0 * k).round(), (2.0 * k).round().max(1.0));
+    let outline = Color::BLACK.with_alpha(0.5);
+    for (draw_color, grow) in [(outline, 1.0), (color, 0.0)] {
+        frame.ui_rect_centered(c.x - gap - len * 0.5, c.y, len + 2.0 * grow, th + 2.0 * grow, draw_color);
+        frame.ui_rect_centered(c.x + gap + len * 0.5, c.y, len + 2.0 * grow, th + 2.0 * grow, draw_color);
+        frame.ui_rect_centered(c.x, c.y - gap - len * 0.5, th + 2.0 * grow, len + 2.0 * grow, draw_color);
+        frame.ui_rect_centered(c.x, c.y + gap + len * 0.5, th + 2.0 * grow, len + 2.0 * grow, draw_color);
+        frame.ui_rect_centered(c.x, c.y, th + 2.0 * grow, th + 2.0 * grow, draw_color);
+    }
+}
+
+/// Thème des menus : noir, os et rouge sang.
+fn theme() -> Theme {
+    Theme {
+        panel: Color::hex(0x0c0809).with_alpha(0.96),
+        border: Color::hex(0x3a1414),
+        text: Color::hex(0xe8dcc4),
+        text_dim: Color::hex(0x9a8a78),
+        accent: Color::hex(0xd8261a),
+        widget: Color::hex(0x1c1214),
+        widget_hover: Color::hex(0x2c1a1c),
+        widget_active: Color::hex(0x40242a),
+    }
+}

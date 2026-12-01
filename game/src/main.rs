@@ -1,0 +1,826 @@
+//! Démo FPS low-poly orientée mouvement : arène, zone de parkour, cibles, menus.
+//!
+//! Commandes par défaut (modifiables dans Paramètres > Touches) :
+//! ZQSD bouger, Espace sauter (double saut, wall jump), Maj sprint, Ctrl glissade,
+//! E dash, F flash, clic gauche tirer, Échap menu, F3 debug, F11 plein écran, F12 capture.
+
+// En release sous Windows : pas de fenêtre de console à côté du jeu.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod level;
+mod menu;
+mod models;
+mod settings;
+
+use std::f32::consts::TAU;
+
+use fastfps_engine::noise::Rng;
+use fastfps_engine::prelude::*;
+use level::Level;
+use menu::{Menu, PerfInfo, Screen};
+use models::MUZZLE;
+use settings::{bind_label, Action, Settings, VIEW_DISTANCES};
+
+/// Bit qui marque les colliders de cibles ; les 32 bits bas contiennent l'index.
+const TAG_TARGET: u64 = 1 << 32;
+const TRACER_LIFE: f32 = 0.08;
+const FIRE_INTERVAL: f32 = 0.14;
+const RESPAWN_DELAY: f32 = 3.0;
+const EMBER_COUNTS: [usize; 3] = [0, 120, 260];
+
+// Capacités
+const DASH_SPEED: f32 = 24.0;
+const DASH_TIME: f32 = 0.16;
+const DASH_CHARGES: f32 = 2.0;
+const DASH_RECHARGE: f32 = 1.6;
+const FLASH_DISTANCE: f32 = 7.5;
+const FLASH_COOLDOWN: f32 = 6.0;
+const JUMP_BUFFER: f32 = 0.15;
+
+struct Target {
+    home: Vec3,
+    position: Vec3,
+    phase: f32,
+    color: Color,
+    collider: Option<ColliderId>,
+    respawn_in: f32,
+}
+
+struct Tracer {
+    from: Vec3,
+    to: Vec3,
+    life: f32,
+}
+
+struct Particle {
+    position: Vec3,
+    velocity: Vec3,
+    life: f32,
+    max_life: f32,
+    size: f32,
+    color: Color,
+    gravity: f32,
+}
+
+struct Meshes {
+    cube: MeshId,
+    eye_body: MeshId,
+    eye_iris: MeshId,
+    gun: MeshId,
+    gun_runes: MeshId,
+    gauntlet: MeshId,
+    flash: MeshId,
+}
+
+/// Braise qui flotte dans l'air (ambiance).
+struct Ember {
+    position: Vec3,
+    velocity: Vec3,
+    life: f32,
+    phase: f32,
+}
+
+/// Ambiance « éclipse » : soleil noir, ciel sang, brouillard rouge.
+fn eclipse_environment() -> Environment {
+    Environment {
+        sun_direction: vec3(0.12, 0.62, -0.78).normalize(),
+        sun_color: Color::hex(0xff6a35),
+        sun_intensity: 1.1,
+        ambient_sky: Color::hex(0x9a4050).scale(0.85),
+        ambient_ground: Color::hex(0x4a2224).scale(0.9),
+        sky_zenith: Color::hex(0x080103),
+        sky_horizon: Color::hex(0x5e140e),
+        fog_density: 0.012,
+        fog_start: 14.0,
+        eclipse: 1.0,
+        sun_size: 0.075,
+        sky_swirl: 1.0,
+        cloud_color: Color::hex(0x0e0203),
+        saturation: 1.05,
+        contrast: 1.0,
+        exposure: 1.3,
+    }
+}
+
+struct FpsGame {
+    world: CollisionWorld,
+    level: Level,
+    meshes: Meshes,
+    target_data: MeshData,
+    player: CharacterController,
+    camera: Camera,
+    targets: Vec<Target>,
+    tracers: Vec<Tracer>,
+    particles: Vec<Particle>,
+    embers: Vec<Ember>,
+    rng: Rng,
+
+    settings: Settings,
+    menu: Menu,
+
+    // Entrées / capacités
+    jump_buffer: f32,
+    fire_cooldown: f32,
+    dash_charges: f32,
+    flash_cooldown: f32,
+
+    // Effets
+    recoil: f32,
+    muzzle_flash: f32,
+    hit_marker: f32,
+    bob_phase: f32,
+    fov_kick: f32,
+    roll: f32,
+    land_dip: f32,
+    screen_flash: f32,
+
+    score: u32,
+    shots: u32,
+    hits: u32,
+    debug: bool,
+    /// Mode capture automatique (tests) : `FASTFPS_SCREENSHOT=chemin`, `FASTFPS_VIEW=menu|settings:N|game`.
+    auto_screenshot: Option<(String, String)>,
+    screenshot_taken: bool,
+}
+
+fn apply_settings(ctx: &mut Context, s: &mut Settings) {
+    ctx.set_vsync(s.vsync);
+    s.msaa = ctx.set_msaa(s.msaa);
+    ctx.set_fps_limit((s.fps_limit > 0).then_some(s.fps_limit as f32));
+    ctx.set_fullscreen(s.fullscreen);
+}
+
+impl FpsGame {
+    fn spawn_target(&mut self, i: usize) {
+        let t = &mut self.targets[i];
+        t.position = t.home;
+        t.collider = Some(self.world.add_mesh(
+            &self.target_data,
+            Mat4::from_translation(t.position),
+            TAG_TARGET | i as u64,
+        ));
+    }
+
+    /// Direction de déplacement voulue (horizontale) et axe avant/arrière.
+    fn wish(&self, input: &Input) -> (Vec3, f32) {
+        let s = &self.settings;
+        let axis = |neg: Action, pos: Action| {
+            (s.down(input, pos) as i32 - s.down(input, neg) as i32) as f32
+        };
+        let forward = axis(Action::Back, Action::Forward);
+        let strafe = axis(Action::Left, Action::Right);
+        let wish = self.camera.flat_forward() * forward + self.camera.right() * strafe;
+        (wish.normalize_or_zero(), forward)
+    }
+
+    fn view_model_matrix(&self) -> Mat4 {
+        let speed = (self.player.horizontal_speed() / self.player.settings.walk_speed).min(1.5);
+        let bob = if self.settings.head_bob && self.player.is_grounded() {
+            vec3(self.bob_phase.sin() * 0.012, -(self.bob_phase.cos().abs()) * 0.014, 0.0) * speed
+        } else {
+            Vec3::ZERO
+        };
+        let slide = if self.player.is_sliding() { vec3(-0.03, -0.03, 0.0) } else { Vec3::ZERO };
+        self.camera.world_matrix()
+            * Mat4::from_translation(vec3(0.15, -0.14, -0.38) + bob + slide + vec3(0.0, 0.0, self.recoil * 0.05))
+            * Mat4::from_rotation_x(self.recoil * 0.12)
+            * Mat4::from_rotation_z(if self.player.is_sliding() { 0.25 } else { 0.0 })
+            * Mat4::from_scale(Vec3::splat(0.48))
+    }
+
+    fn burst(&mut self, at: Vec3, dir: Vec3, count: usize, color: Color, speed: f32, gravity: f32) {
+        for _ in 0..count {
+            let d = (dir + self.rng.unit_vector() * 0.9).normalize_or_zero();
+            let life = self.rng.range(0.35, 0.8);
+            self.particles.push(Particle {
+                position: at,
+                velocity: d * speed * self.rng.range(0.5, 1.2),
+                life,
+                max_life: life,
+                size: self.rng.range(0.06, 0.16),
+                color,
+                gravity,
+            });
+        }
+    }
+
+    fn fire(&mut self) {
+        self.shots += 1;
+        self.recoil = (self.recoil + 0.7).min(1.4);
+        self.muzzle_flash = 0.05;
+
+        let spread = self.rng.unit_vector() * 0.003;
+        let ray = Ray::new(self.camera.position, self.camera.forward() + spread);
+        let muzzle = self.view_model_matrix().transform_point3(MUZZLE);
+        self.recoil = (self.recoil + 0.2).min(1.6);
+
+        let end = match self.world.raycast(&ray, 400.0) {
+            Some(hit) if hit.user & TAG_TARGET != 0 => {
+                let i = (hit.user & 0xffff_ffff) as usize;
+                if let Some(id) = self.targets[i].collider.take() {
+                    self.world.remove(id);
+                }
+                self.targets[i].respawn_in = RESPAWN_DELAY;
+                let (pos, color) = (self.targets[i].position, self.targets[i].color);
+                self.burst(pos, Vec3::Y, 18, Color::hex(0x6a0a0a), 7.0, 18.0);
+                self.burst(pos, Vec3::Y, 12, color, 5.0, 6.0);
+                self.score += 1;
+                self.hits += 1;
+                self.hit_marker = 0.15;
+                hit.point
+            }
+            Some(hit) => {
+                self.burst(hit.point, hit.normal, 7, Color::hex(0xffa040), 4.5, 18.0);
+                hit.point
+            }
+            None => ray.at(400.0),
+        };
+        self.tracers.push(Tracer { from: muzzle, to: end, life: TRACER_LIFE });
+    }
+
+    fn try_dash(&mut self, input: &Input) {
+        if self.dash_charges < 1.0 || self.player.is_mantling() {
+            return;
+        }
+        let (wish, _) = self.wish(input);
+        let dir = if wish == Vec3::ZERO { self.camera.flat_forward() } else { wish };
+        self.player.dash(dir + Vec3::Y * 0.08, DASH_SPEED, DASH_TIME);
+        self.dash_charges -= 1.0;
+        self.fov_kick = 12.0;
+        let at = self.player.position + Vec3::Y;
+        self.burst(at, -dir, 10, Color::hex(0xff3b2f), 4.0, 0.0);
+    }
+
+    fn try_flash(&mut self, input: &Input) {
+        if self.flash_cooldown > 0.0 {
+            return;
+        }
+        let (wish, _) = self.wish(input);
+        let dir = if wish == Vec3::ZERO { self.camera.flat_forward() } else { wish };
+        let from = self.player.position + Vec3::Y;
+        if let Some(to) = self.player.blink(&self.world, dir, FLASH_DISTANCE) {
+            self.flash_cooldown = FLASH_COOLDOWN;
+            self.screen_flash = 0.18;
+            let gold = Color::hex(0xffb03b);
+            self.burst(from, Vec3::Y, 18, gold, 3.0, -2.0);
+            self.burst(to + Vec3::Y, Vec3::Y, 14, gold, 2.0, -2.0);
+        }
+    }
+
+    fn movement_state(&self) -> Option<&'static str> {
+        if self.player.is_dashing() {
+            Some("Dash")
+        } else if self.player.is_mantling() {
+            Some("Escalade")
+        } else if self.player.is_wall_running() {
+            Some("Wall run")
+        } else if self.player.is_sliding() {
+            Some("Glissade")
+        } else {
+            None
+        }
+    }
+
+    fn draw_hud(&self, ctx: &Context, frame: &mut Frame) {
+        let screen = frame.screen_size();
+        let k = (screen.y / 720.0).max(0.75);
+        let font = (2.0 * k).round().max(1.0);
+        let c = screen * 0.5;
+
+        frame.vignette(0.65, Color::hex(0x0e0204));
+        menu::draw_crosshair(frame, c, &self.settings, self.recoil * 4.0, self.hit_marker > 0.0);
+
+        // FPS (en haut à gauche)
+        if self.settings.show_fps {
+            let fps = ctx.time().fps();
+            let color = if fps >= 100.0 {
+                Color::hex(0x7dff8a)
+            } else if fps >= 50.0 {
+                Color::hex(0xffd75d)
+            } else {
+                Color::hex(0xff6b5d)
+            };
+            frame.text_shadowed(14.0 * k, 12.0 * k, font, color, &format!("{fps:.0} FPS"));
+        }
+
+        // Score (en haut à droite)
+        let accuracy = if self.shots > 0 { self.hits * 100 / self.shots } else { 0 };
+        let score = format!("Score {}   Precision {}%", self.score, accuracy);
+        let w = Frame::text_width(&score, font);
+        frame.text_shadowed(screen.x - w - 14.0 * k, 12.0 * k, font, Color::WHITE, &score);
+
+        // État du mouvement + vitesse (sous le réticule)
+        let mut y = c.y + 34.0 * k;
+        if let Some(state) = self.movement_state() {
+            let w = Frame::text_width(state, font);
+            frame.text_shadowed(c.x - w * 0.5, y, font, Color::hex(0xff3b2f), state);
+        }
+        y += 16.0 * k;
+        if self.settings.show_speed {
+            let speed = format!("{:.1} m/s", self.player.horizontal_speed());
+            let w = Frame::text_width(&speed, font);
+            frame.text_shadowed(c.x - w * 0.5, y, font, Color::WHITE.with_alpha(0.75), &speed);
+        }
+
+        // Capacités (en bas au centre)
+        let size = 64.0 * k;
+        let gap = 14.0 * k;
+        let by = screen.y - size - 28.0 * k;
+        let input = ctx.input();
+        let boxes = [
+            ("Dash", bind_label(input, self.settings.bind(Action::Dash))),
+            ("Flash", bind_label(input, self.settings.bind(Action::Flash))),
+        ];
+        let total = boxes.len() as f32 * size + (boxes.len() - 1) as f32 * gap;
+        for (i, (name, key)) in boxes.iter().enumerate() {
+            let x = c.x - total * 0.5 + i as f32 * (size + gap);
+            frame.ui_rect(x, by, size, size, Color::hex(0x0c0809).with_alpha(0.8));
+            let ready_fraction = if i == 0 {
+                (self.dash_charges / DASH_CHARGES).min(1.0)
+            } else {
+                1.0 - (self.flash_cooldown / FLASH_COOLDOWN).clamp(0.0, 1.0)
+            };
+            let ready = if i == 0 { self.dash_charges >= 1.0 } else { self.flash_cooldown <= 0.0 };
+            let accent = if i == 0 { Color::hex(0xff3b2f) } else { Color::hex(0xffb03b) };
+            // Remplissage = recharge
+            let fill_h = size * ready_fraction;
+            frame.ui_rect(x, by + size - fill_h, size, fill_h, accent.with_alpha(if ready { 0.35 } else { 0.15 }));
+            // Bordure
+            let t = (2.0 * k).round().max(1.0);
+            let border = if ready { accent } else { Color::hex(0x3a1c1c) };
+            frame.ui_rect(x, by, size, t, border);
+            frame.ui_rect(x, by + size - t, size, t, border);
+            frame.ui_rect(x, by, t, size, border);
+            frame.ui_rect(x + size - t, by, t, size, border);
+
+            let name_w = Frame::text_width(name, font);
+            frame.text_shadowed(x + (size - name_w) * 0.5, by + 10.0 * k, font, Color::WHITE, name);
+            let key_w = Frame::text_width(key, font);
+            frame.text_shadowed(x + (size - key_w) * 0.5, by + size - 22.0 * k, font, Color::WHITE.with_alpha(0.7), key);
+
+            if i == 0 {
+                // Charges de dash
+                let pip_w = (size - 20.0 * k) / DASH_CHARGES;
+                for p in 0..DASH_CHARGES as usize {
+                    let filled = self.dash_charges >= p as f32 + 1.0;
+                    let px = x + 10.0 * k + p as f32 * pip_w;
+                    let color = if filled { accent } else { Color::hex(0x3a1c1c) };
+                    frame.ui_rect(px + 2.0 * k, by + size * 0.5 - 2.0 * k, pip_w - 4.0 * k, 4.0 * k, color);
+                }
+            } else if !ready {
+                let secs = format!("{:.1}", self.flash_cooldown);
+                let w = Frame::text_width(&secs, font);
+                frame.text_shadowed(x + (size - w) * 0.5, by + size * 0.5 - 6.0 * k, font, Color::WHITE, &secs);
+            }
+        }
+
+        // Sauts en l'air restants (petits losanges à gauche des capacités)
+        let jx = c.x - total * 0.5 - 26.0 * k;
+        for j in 0..self.player.settings.air_jumps {
+            let filled = j < self.player.air_jumps_left() || self.player.is_grounded();
+            let color = if filled { Color::WHITE.with_alpha(0.85) } else { Color::WHITE.with_alpha(0.2) };
+            frame.ui_rect_centered(jx, by + size - 10.0 * k - j as f32 * 14.0 * k, 10.0 * k, 10.0 * k, color);
+        }
+
+        if self.screen_flash > 0.0 {
+            frame.ui_rect(0.0, 0.0, screen.x, screen.y, Color::hex(0xffd29a).with_alpha(self.screen_flash * 2.0));
+        }
+    }
+}
+
+impl Game for FpsGame {
+    fn init(ctx: &mut Context) -> Self {
+        let mut settings = Settings::load();
+        apply_settings(ctx, &mut settings);
+
+        let mut world = CollisionWorld::new();
+        let level = level::build(ctx, &mut world);
+
+        // Collision des cibles : une simple sphère (le visuel est un œil).
+        let target_data = MeshData::icosphere(0.6, 1, Color::WHITE);
+        let meshes = Meshes {
+            cube: ctx.create_mesh(&MeshData::cuboid(Vec3::ONE, Color::WHITE)),
+            eye_body: ctx.create_mesh(&models::eye_body()),
+            eye_iris: ctx.create_mesh(&models::eye_iris()),
+            gun: ctx.create_mesh(&models::hand_cannon()),
+            gun_runes: ctx.create_mesh(&models::hand_cannon_runes()),
+            gauntlet: ctx.create_mesh(&models::gauntlet()),
+            flash: ctx.create_mesh(&MeshData::icosphere(1.0, 0, Color::WHITE)),
+        };
+
+        // Couleurs des iris
+        let palette = [0xff3b1f, 0xffb22e, 0xff2a6a, 0x9bff3a, 0xc04dff].map(Color::hex);
+        let targets = level
+            .target_spots
+            .iter()
+            .enumerate()
+            .map(|(i, &home)| Target {
+                home,
+                position: home,
+                phase: i as f32 * 1.7,
+                color: palette[i % palette.len()],
+                collider: None,
+                respawn_in: 0.0,
+            })
+            .collect();
+
+        let mut player = CharacterController::new(level.spawn);
+        player.settings.sprint_speed = 10.5;
+
+        let auto_screenshot = std::env::var("FASTFPS_SCREENSHOT")
+            .ok()
+            .map(|p| (p, std::env::var("FASTFPS_VIEW").unwrap_or_else(|_| "game".into())));
+        let mut menu = Menu::new();
+        if let Some((_, view)) = &auto_screenshot {
+            match view.split_once(':') {
+                Some(("settings", tab)) => menu.open_settings(tab.parse().unwrap_or(0)),
+                _ if view.as_str() == "menu" => {}
+                _ => {
+                    menu.screen = Screen::Hidden;
+                    menu.started = true;
+                }
+            }
+        }
+
+        let mut game = Self {
+            world,
+            meshes,
+            target_data,
+            camera: Camera { position: player.eye_position(), ..Camera::default() },
+            player,
+            level,
+            targets,
+            tracers: Vec::new(),
+            particles: Vec::new(),
+            embers: Vec::new(),
+            rng: Rng::new(42),
+            settings,
+            menu,
+            jump_buffer: 0.0,
+            fire_cooldown: 0.0,
+            dash_charges: DASH_CHARGES,
+            flash_cooldown: 0.0,
+            recoil: 0.0,
+            muzzle_flash: 0.0,
+            hit_marker: 0.0,
+            bob_phase: 0.0,
+            fov_kick: 0.0,
+            roll: 0.0,
+            land_dip: 0.0,
+            screen_flash: 0.0,
+            score: 0,
+            shots: 0,
+            hits: 0,
+            debug: false,
+            auto_screenshot,
+            screenshot_taken: false,
+        };
+        for i in 0..game.targets.len() {
+            game.spawn_target(i);
+        }
+
+        // Test : FASTFPS_VIEW=game@x,z,yaw,pitch place la caméra pour une capture.
+        if let Some(spec) = game.auto_screenshot.as_ref().and_then(|(_, v)| v.strip_prefix("game@")) {
+            let n: Vec<f32> = spec.split(',').filter_map(|v| v.parse().ok()).collect();
+            if n.len() >= 3 {
+                let ray = Ray::new(vec3(n[0], 500.0, n[1]), Vec3::NEG_Y);
+                let y = game.world.raycast(&ray, 1000.0).map_or(0.0, |h| h.point.y);
+                game.player.teleport(vec3(n[0], y + 0.05, n[1]));
+                game.camera.yaw = n[2].to_radians();
+                game.camera.pitch = n.get(3).copied().unwrap_or(0.0).to_radians();
+            }
+        }
+        game
+    }
+
+    fn update(&mut self, ctx: &mut Context) {
+        let dt = ctx.time().delta();
+
+        // Capture automatique (tests du rendu sans jouer).
+        if let Some((path, _)) = &self.auto_screenshot {
+            let t = ctx.time().elapsed();
+            if t >= 2.5 && !self.screenshot_taken {
+                ctx.screenshot(path.clone());
+                self.screenshot_taken = true;
+            } else if self.screenshot_taken {
+                ctx.quit();
+            }
+        }
+
+        if ctx.input().key_pressed(KeyCode::F11) {
+            self.settings.fullscreen = !self.settings.fullscreen;
+            ctx.set_fullscreen(self.settings.fullscreen);
+            self.settings.save();
+        }
+        if ctx.input().key_pressed(KeyCode::F3) {
+            self.debug = !self.debug;
+        }
+
+        // Effets qui s'estompent même en pause
+        self.screen_flash = (self.screen_flash - dt).max(0.0);
+
+        if self.menu.is_open() {
+            if ctx.cursor_grabbed() {
+                ctx.set_cursor_grab(false);
+            }
+            ctx.set_status("Menu");
+            return; // le menu est géré dans render() (il a besoin de la Frame)
+        }
+
+        // Souris libérée (Échap, perte de focus) → pause.
+        if ctx.input().key_pressed(KeyCode::Escape) || (!ctx.cursor_grabbed() && self.auto_screenshot.is_none()) {
+            ctx.set_cursor_grab(false);
+            self.menu.open();
+            return;
+        }
+
+        let input = ctx.input();
+        let d = input.mouse_delta() * self.settings.radians_per_count();
+        let pitch_sign = if self.settings.invert_y { 1.0 } else { -1.0 };
+        self.camera.rotate(d.x, d.y * pitch_sign);
+
+        if self.settings.pressed(input, Action::Jump) {
+            self.jump_buffer = JUMP_BUFFER;
+        }
+        if self.settings.pressed(input, Action::Dash) {
+            self.try_dash(input);
+        }
+        if self.settings.pressed(input, Action::Flash) {
+            self.try_flash(input);
+        }
+
+        // Tir automatique
+        self.fire_cooldown -= dt;
+        if self.settings.down(input, Action::Fire) && self.fire_cooldown <= 0.0 {
+            self.fire();
+            self.fire_cooldown = FIRE_INTERVAL;
+        }
+
+        // Recharges
+        self.dash_charges = (self.dash_charges + dt / DASH_RECHARGE).min(DASH_CHARGES);
+        self.flash_cooldown = (self.flash_cooldown - dt).max(0.0);
+
+        // Effets visuels
+        self.recoil = (self.recoil - dt * 7.0).max(0.0);
+        self.muzzle_flash -= dt;
+        self.hit_marker -= dt;
+        self.fov_kick = (self.fov_kick - dt * 40.0).max(0.0);
+        self.land_dip = (self.land_dip - dt * 1.2).max(0.0);
+        if self.player.is_grounded() {
+            self.bob_phase = (self.bob_phase + self.player.horizontal_speed() * dt * 1.7) % TAU;
+        }
+        for p in &mut self.particles {
+            p.velocity.y -= p.gravity * dt;
+            p.position += p.velocity * dt;
+            p.life -= dt;
+        }
+        self.particles.retain(|p| p.life > 0.0);
+        for t in &mut self.tracers {
+            t.life -= dt;
+        }
+        self.tracers.retain(|t| t.life > 0.0);
+
+        let accuracy = if self.shots > 0 { self.hits * 100 / self.shots } else { 0 };
+        ctx.set_status(format!("Score {} | Precision {}%", self.score, accuracy));
+    }
+
+    fn fixed_update(&mut self, ctx: &mut Context) {
+        if self.menu.is_open() {
+            return; // jeu en pause
+        }
+        let dt = ctx.time().fixed_delta();
+        let input = ctx.input();
+
+        let (wish, forward) = self.wish(input);
+        let move_input = MoveInput {
+            wish_dir: wish,
+            sprint: self.settings.down(input, Action::Sprint) && forward > 0.0,
+            jump: self.jump_buffer > 0.0
+                || (self.settings.down(input, Action::Jump) && self.player.is_grounded()),
+            crouch: self.settings.down(input, Action::Crouch),
+        };
+        let ev = self.player.update(&self.world, move_input, dt);
+        if ev.any_jump() {
+            self.jump_buffer = 0.0;
+        }
+        self.jump_buffer -= dt;
+        if ev.landed && ev.land_speed > 8.0 {
+            self.land_dip = ((ev.land_speed - 8.0) * 0.012).min(0.18);
+        }
+        if ev.slide_started {
+            self.fov_kick = self.fov_kick.max(5.0);
+        }
+        if ev.wall_jumped || ev.air_jumped {
+            let at = self.player.position;
+            self.burst(at, Vec3::NEG_Y, 6, Color::WHITE.with_alpha(0.8), 2.5, 4.0);
+        }
+
+        // Tremplins
+        let feet = self.player.position;
+        for pad in &self.level.pads {
+            let d = Vec3::new(feet.x - pad.position.x, 0.0, feet.z - pad.position.z).length();
+            if d < pad.radius && (feet.y - pad.position.y).abs() < 0.45 && self.player.velocity.y <= 1.0 {
+                let v = self.player.velocity;
+                self.player.launch(Vec3::new(v.x * 0.6 + pad.launch.x, pad.launch.y, v.z * 0.6 + pad.launch.z));
+                self.fov_kick = 10.0;
+            }
+        }
+
+        if self.player.position.y < -40.0 {
+            self.player.teleport(self.level.spawn);
+        }
+
+        // Cibles : elles flottent (collider déplacé) et réapparaissent après un délai.
+        let t = ctx.time().elapsed();
+        for i in 0..self.targets.len() {
+            let target = &mut self.targets[i];
+            match target.collider {
+                Some(id) => {
+                    target.position = target.home + Vec3::Y * (t * 1.6 + target.phase).sin() * 0.45;
+                    self.world.set_transform(id, Mat4::from_translation(target.position));
+                }
+                None => {
+                    target.respawn_in -= dt;
+                    if target.respawn_in <= 0.0 {
+                        self.spawn_target(i);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render(&mut self, ctx: &mut Context, frame: &mut Frame) {
+        let dt = ctx.time().delta();
+        let s = &self.settings;
+
+        // --- Caméra ---
+        self.camera.position = self.player.interpolated_eye(ctx.time().alpha()) - Vec3::Y * self.land_dip;
+        let screen = frame.screen_size();
+        let aspect = screen.x / screen.y.max(1.0);
+        let mut hfov = s.fov;
+        if s.dynamic_fov {
+            let sprint = ((self.player.horizontal_speed() - self.player.settings.walk_speed) / 4.0).clamp(0.0, 1.0);
+            hfov += sprint * 6.0 + self.fov_kick;
+        }
+        // Le réglage est un FOV horizontal (comme la plupart des FPS) : on le convertit.
+        let target_fov_y = 2.0 * ((hfov.to_radians() * 0.5).tan() / aspect).atan();
+        self.camera.fov_y += (target_fov_y - self.camera.fov_y) * (dt * 12.0).min(1.0);
+
+        let target_roll = match self.player.wall_run_normal() {
+            Some(n) if s.camera_tilt => self.camera.right().dot(-n).signum() * 9f32.to_radians(),
+            _ => 0.0,
+        };
+        self.roll += (target_roll - self.roll) * (dt * 8.0).min(1.0);
+        self.camera.roll = self.roll;
+
+        let (_, far, fog) = VIEW_DISTANCES[s.view_distance.min(VIEW_DISTANCES.len() - 1)];
+        self.camera.far = far;
+        frame.environment = eclipse_environment();
+        frame.environment.fog_density = fog * 1.3;
+        frame.camera = self.camera;
+        let t = ctx.time().elapsed();
+
+        // --- Monde ---
+        for p in self.level.props.iter().filter(|p| p.detail <= s.detail) {
+            frame.draw_emissive(p.mesh, p.transform, p.tint, p.emissive);
+        }
+
+        // Braseros : flammes qui vacillent + lumière
+        for (i, &pos) in self.level.braziers.iter().enumerate() {
+            let k = i as f32 * 1.7;
+            let f = 0.85 + 0.15 * (t * 13.0 + k).sin() * (t * 7.3 + k * 2.0).sin();
+            let m = Mat4::from_scale_rotation_translation(vec3(1.0, f * 1.2, 1.0), Quat::from_rotation_y(t * 2.0 + k), pos);
+            frame.draw_emissive(self.level.flame_mesh, m, Color::WHITE, 1.0);
+            frame.point_light(pos + Vec3::Y * 0.7, Color::hex(0xff6a2a), 2.4 * f, 12.0);
+        }
+        // Lave
+        for (i, &(pos, r)) in self.level.lava.iter().enumerate() {
+            let f = 0.9 + 0.1 * (t * 1.5 + i as f32).sin();
+            frame.point_light(pos + Vec3::Y * 0.5, Color::hex(0xff4a12), 2.2 * f, r * 4.0);
+        }
+        // Tremplins : runes qui pulsent
+        for pad in &self.level.pads {
+            let glow = 0.5 + 0.5 * (t * 4.0).sin();
+            frame.draw_emissive(self.level.pad_glow, Mat4::from_translation(pad.position - Vec3::Y * 0.25), Color::hex(0xff3a1a), 0.6 + glow * 0.4);
+            frame.point_light(pad.position + Vec3::Y * 0.6, Color::hex(0xff3a1a), 1.2 + glow, 7.0);
+        }
+        // Cibles : des yeux qui fixent le joueur
+        for target in self.targets.iter().filter(|t| t.collider.is_some()) {
+            let to_cam = (self.camera.position - target.position).normalize_or_zero();
+            let rot = Quat::from_rotation_arc(Vec3::Z, to_cam);
+            let m = Mat4::from_rotation_translation(rot, target.position);
+            frame.draw_emissive(self.meshes.eye_body, m, Color::WHITE, 0.05);
+            frame.draw_emissive(self.meshes.eye_iris, m, target.color, 0.9);
+            frame.point_light(target.position + to_cam * 0.8, target.color, 0.9, 5.0);
+        }
+
+        // Braises qui flottent autour du joueur
+        let wanted = EMBER_COUNTS[s.detail.min(EMBER_COUNTS.len() - 1)];
+        let cam = self.camera.position;
+        self.embers.truncate(wanted);
+        while self.embers.len() < wanted {
+            self.embers.push(Ember { position: cam, velocity: Vec3::ZERO, life: 0.0, phase: 0.0 });
+        }
+        for e in &mut self.embers {
+            e.life -= dt;
+            if e.life <= 0.0 || e.position.distance(cam) > 32.0 {
+                let a = self.rng.range(0.0, TAU);
+                let d = self.rng.range(1.0, 28.0);
+                e.position = cam + vec3(a.cos() * d, self.rng.range(-3.0, 10.0), a.sin() * d);
+                e.velocity = vec3(self.rng.range(-0.4, 0.4), self.rng.range(0.4, 1.3), self.rng.range(-0.4, 0.4));
+                e.life = self.rng.range(4.0, 9.0);
+                e.phase = self.rng.range(0.0, TAU);
+            }
+            let wobble = vec3((t * 1.3 + e.phase).sin(), 0.0, (t * 1.1 + e.phase).cos()) * 0.35;
+            e.position += (e.velocity + wobble) * dt;
+            let flicker = 0.6 + 0.4 * (t * 9.0 + e.phase * 3.0).sin();
+            let size = 0.045 * flicker * (e.life / 2.0).min(1.0);
+            frame.draw_emissive(
+                self.meshes.cube,
+                Mat4::from_scale_rotation_translation(Vec3::splat(size), Quat::from_rotation_y(e.phase + t), e.position),
+                Color::hex(0xff7a2a),
+                1.0,
+            );
+        }
+        for p in &self.particles {
+            let size = p.size * (p.life / p.max_life);
+            frame.draw_emissive(
+                self.meshes.cube,
+                Mat4::from_scale_rotation_translation(Vec3::splat(size), Quat::from_rotation_y(p.life * 9.0), p.position),
+                p.color,
+                0.6,
+            );
+        }
+        for tr in &self.tracers {
+            frame.line(tr.from, tr.to, Color::hex(0xff8a4a).with_alpha(tr.life / TRACER_LIFE));
+        }
+
+        // --- Arme (canon à main + gantelet) ---
+        let vm = self.view_model_matrix();
+        if self.muzzle_flash > 0.0 {
+            frame.point_light(vm.transform_point3(MUZZLE), Color::hex(0xff7a2a), 4.0, 9.0);
+        }
+        if s.show_weapon && !self.menu.is_open() {
+            frame.draw_viewmodel(self.meshes.gun, vm, Color::WHITE, 0.0);
+            frame.draw_viewmodel(self.meshes.gauntlet, vm, Color::WHITE, 0.0);
+            let pulse = 0.65 + 0.35 * (t * 2.5).sin() + self.recoil * 0.3;
+            frame.draw_viewmodel(self.meshes.gun_runes, vm, Color::WHITE, pulse.min(1.0));
+            if self.muzzle_flash > 0.0 {
+                let m = vm * Mat4::from_scale_rotation_translation(Vec3::splat(0.07), Quat::from_rotation_z(t * 40.0), MUZZLE);
+                frame.draw_viewmodel(self.meshes.flash, m, Color::hex(0xff7a2a), 1.0);
+            }
+        }
+
+        // --- Debug ---
+        if self.debug {
+            self.world.debug_draw(frame, self.player.position, 6.0, Color::hex(0x00ff88).with_alpha(0.6));
+            self.player.debug_draw(frame, Color::hex(0xff3366));
+        }
+
+        // --- Interface ---
+        if !self.menu.is_open() {
+            self.draw_hud(ctx, frame);
+            return;
+        }
+        let perf = PerfInfo {
+            fps: ctx.time().fps(),
+            frame_ms: if ctx.time().fps() > 0.0 { 1000.0 / ctx.time().fps() } else { 0.0 },
+            stats: ctx.render_stats(),
+            msaa_options: ctx.supported_msaa(),
+        };
+        let result = self.menu.draw(ctx.input(), frame, &mut self.settings, &perf);
+        if result.changed {
+            apply_settings(ctx, &mut self.settings);
+        }
+        if result.resume {
+            self.menu.screen = Screen::Hidden;
+            self.menu.started = true;
+            ctx.set_cursor_grab(true);
+        }
+        if result.quit {
+            ctx.quit();
+        }
+    }
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,wgpu_hal=error,fastfps_engine=info"))
+        .init();
+    let config = EngineConfig {
+        title: "FastFPS".into(),
+        screenshot_dir: Some(data_dir().join("captures")),
+        ..Default::default()
+    };
+    if let Err(e) = fastfps_engine::app::run::<FpsGame>(config) {
+        // Sans console (release Windows, app macOS), on laisse une trace dans un fichier.
+        let report = data_dir().join("erreur.txt");
+        let _ = std::fs::write(&report, format!("FastFPS n'a pas pu démarrer :\n{e}\n"));
+        eprintln!("Erreur : {e} (détails dans {})", report.display());
+        std::process::exit(1);
+    }
+}
+
+/// Dossier des réglages et captures du joueur.
+pub fn data_dir() -> std::path::PathBuf {
+    fastfps_engine::paths::data_dir("FastFPS")
+}

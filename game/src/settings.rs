@@ -1,0 +1,360 @@
+//! Réglages du joueur, sauvegardés dans `settings.cfg` (format `clé=valeur`).
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use fastfps_engine::prelude::*;
+
+/// Une touche du clavier ou un bouton de la souris.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bind {
+    Key(KeyCode),
+    Mouse(MouseButton),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Forward,
+    Back,
+    Left,
+    Right,
+    Jump,
+    Sprint,
+    Crouch,
+    Dash,
+    Flash,
+    Fire,
+}
+
+impl Action {
+    pub const ALL: [Action; 10] = [
+        Action::Forward,
+        Action::Back,
+        Action::Left,
+        Action::Right,
+        Action::Jump,
+        Action::Sprint,
+        Action::Crouch,
+        Action::Dash,
+        Action::Flash,
+        Action::Fire,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Forward => "Avancer",
+            Action::Back => "Reculer",
+            Action::Left => "Gauche",
+            Action::Right => "Droite",
+            Action::Jump => "Sauter / wall jump",
+            Action::Sprint => "Sprint",
+            Action::Crouch => "Accroupi / glissade",
+            Action::Dash => "Dash",
+            Action::Flash => "Flash",
+            Action::Fire => "Tirer",
+        }
+    }
+
+    fn config_key(self) -> &'static str {
+        match self {
+            Action::Forward => "forward",
+            Action::Back => "back",
+            Action::Left => "left",
+            Action::Right => "right",
+            Action::Jump => "jump",
+            Action::Sprint => "sprint",
+            Action::Crouch => "crouch",
+            Action::Dash => "dash",
+            Action::Flash => "flash",
+            Action::Fire => "fire",
+        }
+    }
+
+    /// Touches physiques : KeyW/KeyA = Z/Q sur un clavier AZERTY.
+    fn default_bind(self) -> Bind {
+        match self {
+            Action::Forward => Bind::Key(KeyCode::KeyW),
+            Action::Back => Bind::Key(KeyCode::KeyS),
+            Action::Left => Bind::Key(KeyCode::KeyA),
+            Action::Right => Bind::Key(KeyCode::KeyD),
+            Action::Jump => Bind::Key(KeyCode::Space),
+            Action::Sprint => Bind::Key(KeyCode::ShiftLeft),
+            Action::Crouch => Bind::Key(KeyCode::ControlLeft),
+            Action::Dash => Bind::Key(KeyCode::KeyE),
+            Action::Flash => Bind::Key(KeyCode::KeyF),
+            Action::Fire => Bind::Mouse(MouseButton::Left),
+        }
+    }
+
+    fn index(self) -> usize {
+        Action::ALL.iter().position(|a| *a == self).unwrap_or(0)
+    }
+}
+
+pub const CROSSHAIR_COLORS: [(&str, u32); 5] = [
+    ("Blanc", 0xffffff),
+    ("Vert", 0x5dff7a),
+    ("Cyan", 0x5de4ff),
+    ("Jaune", 0xffe45d),
+    ("Rose", 0xff5dc8),
+];
+
+/// (nom, distance max de la caméra, densité du brouillard)
+pub const VIEW_DISTANCES: [(&str, f32, f32); 4] = [
+    ("Courte", 160.0, 0.016),
+    ("Moyenne", 300.0, 0.010),
+    ("Longue", 520.0, 0.007),
+    ("Ultra", 900.0, 0.0045),
+];
+
+pub const DETAIL_LEVELS: [&str; 3] = ["Bas", "Moyen", "Haut"];
+
+/// 0 = illimité.
+pub const FPS_LIMITS: [u32; 8] = [0, 30, 60, 120, 144, 165, 240, 360];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub sensitivity: f32,
+    pub invert_y: bool,
+    pub fov: f32,
+    pub msaa: u32,
+    pub vsync: bool,
+    pub fps_limit: u32,
+    pub fullscreen: bool,
+    pub view_distance: usize,
+    pub detail: usize,
+    pub show_fps: bool,
+    pub show_speed: bool,
+    pub show_weapon: bool,
+    pub head_bob: bool,
+    pub dynamic_fov: bool,
+    pub camera_tilt: bool,
+    pub crosshair_size: f32,
+    pub crosshair_color: usize,
+    pub binds: [Bind; 10],
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            sensitivity: 0.8,
+            invert_y: false,
+            fov: 90.0,
+            msaa: 4,
+            vsync: true,
+            fps_limit: 0,
+            fullscreen: false,
+            view_distance: 2,
+            detail: 2,
+            show_fps: true,
+            show_speed: true,
+            show_weapon: true,
+            head_bob: true,
+            dynamic_fov: true,
+            camera_tilt: true,
+            crosshair_size: 1.0,
+            crosshair_color: 0,
+            binds: Action::ALL.map(Action::default_bind),
+        }
+    }
+}
+
+impl Settings {
+    /// `%APPDATA%\FastFPS\settings.cfg` (Windows) ou
+    /// `~/Library/Application Support/FastFPS/settings.cfg` (macOS).
+    fn path() -> PathBuf {
+        crate::data_dir().join("settings.cfg")
+    }
+
+    pub fn bind(&self, action: Action) -> Bind {
+        self.binds[action.index()]
+    }
+
+    pub fn set_bind(&mut self, action: Action, bind: Bind) {
+        // Une touche ne peut servir qu'à une action : on échange avec l'ancienne.
+        let old = self.bind(action);
+        for b in &mut self.binds {
+            if *b == bind {
+                *b = old;
+            }
+        }
+        self.binds[action.index()] = bind;
+    }
+
+    pub fn reset_binds(&mut self) {
+        self.binds = Action::ALL.map(Action::default_bind);
+    }
+
+    /// Radians de rotation par unité de mouvement de souris.
+    pub fn radians_per_count(&self) -> f32 {
+        self.sensitivity * 0.001
+    }
+
+    pub fn down(&self, input: &Input, action: Action) -> bool {
+        match self.bind(action) {
+            Bind::Key(k) => input.key_down(k),
+            Bind::Mouse(b) => input.mouse_down(b),
+        }
+    }
+
+    pub fn pressed(&self, input: &Input, action: Action) -> bool {
+        match self.bind(action) {
+            Bind::Key(k) => input.key_pressed(k),
+            Bind::Mouse(b) => input.mouse_pressed(b),
+        }
+    }
+
+    pub fn load() -> Self {
+        let mut s = Settings::default();
+        // Ancien emplacement (dossier courant) repris si le nouveau n'existe pas encore.
+        let text = std::fs::read_to_string(Self::path()).or_else(|_| std::fs::read_to_string("settings.cfg"));
+        let Ok(text) = text else { return s };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let (key, value) = (key.trim(), value.trim());
+            let f = || value.parse::<f32>().ok();
+            let u = || value.parse::<usize>().ok();
+            let b = || value.parse::<bool>().ok();
+            match key {
+                "sensitivity" => s.sensitivity = f().unwrap_or(s.sensitivity).clamp(0.05, 10.0),
+                "invert_y" => s.invert_y = b().unwrap_or(s.invert_y),
+                "fov" => s.fov = f().unwrap_or(s.fov).clamp(60.0, 120.0),
+                "msaa" => s.msaa = u().map_or(s.msaa, |v| v as u32),
+                "vsync" => s.vsync = b().unwrap_or(s.vsync),
+                "fps_limit" => s.fps_limit = u().map_or(s.fps_limit, |v| v as u32),
+                "fullscreen" => s.fullscreen = b().unwrap_or(s.fullscreen),
+                "view_distance" => s.view_distance = u().unwrap_or(s.view_distance).min(VIEW_DISTANCES.len() - 1),
+                "detail" => s.detail = u().unwrap_or(s.detail).min(DETAIL_LEVELS.len() - 1),
+                "show_fps" => s.show_fps = b().unwrap_or(s.show_fps),
+                "show_speed" => s.show_speed = b().unwrap_or(s.show_speed),
+                "show_weapon" => s.show_weapon = b().unwrap_or(s.show_weapon),
+                "head_bob" => s.head_bob = b().unwrap_or(s.head_bob),
+                "dynamic_fov" => s.dynamic_fov = b().unwrap_or(s.dynamic_fov),
+                "camera_tilt" => s.camera_tilt = b().unwrap_or(s.camera_tilt),
+                "crosshair_size" => s.crosshair_size = f().unwrap_or(s.crosshair_size).clamp(0.5, 3.0),
+                "crosshair_color" => s.crosshair_color = u().unwrap_or(0).min(CROSSHAIR_COLORS.len() - 1),
+                k if k.starts_with("bind.") => {
+                    let name = &k[5..];
+                    if let (Some(a), Some(bind)) =
+                        (Action::ALL.iter().find(|a| a.config_key() == name), parse_bind(value))
+                    {
+                        s.binds[a.index()] = bind;
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let mut out = String::from("# Réglages FastFPS (modifiables aussi dans le jeu)\n");
+        let _ = writeln!(out, "sensitivity={}", self.sensitivity);
+        let _ = writeln!(out, "invert_y={}", self.invert_y);
+        let _ = writeln!(out, "fov={}", self.fov);
+        let _ = writeln!(out, "msaa={}", self.msaa);
+        let _ = writeln!(out, "vsync={}", self.vsync);
+        let _ = writeln!(out, "fps_limit={}", self.fps_limit);
+        let _ = writeln!(out, "fullscreen={}", self.fullscreen);
+        let _ = writeln!(out, "view_distance={}", self.view_distance);
+        let _ = writeln!(out, "detail={}", self.detail);
+        let _ = writeln!(out, "show_fps={}", self.show_fps);
+        let _ = writeln!(out, "show_speed={}", self.show_speed);
+        let _ = writeln!(out, "show_weapon={}", self.show_weapon);
+        let _ = writeln!(out, "head_bob={}", self.head_bob);
+        let _ = writeln!(out, "dynamic_fov={}", self.dynamic_fov);
+        let _ = writeln!(out, "camera_tilt={}", self.camera_tilt);
+        let _ = writeln!(out, "crosshair_size={}", self.crosshair_size);
+        let _ = writeln!(out, "crosshair_color={}", self.crosshair_color);
+        for a in Action::ALL {
+            let _ = writeln!(out, "bind.{}={}", a.config_key(), bind_to_string(self.bind(a)));
+        }
+        if let Err(e) = std::fs::write(Self::path(), out) {
+            log::warn!("Impossible d'enregistrer les réglages : {e}");
+        }
+    }
+}
+
+// ---- Noms des touches ------------------------------------------------------------
+
+const KEYS: &[(KeyCode, &str)] = &[
+    (KeyCode::KeyA, "A"), (KeyCode::KeyB, "B"), (KeyCode::KeyC, "C"), (KeyCode::KeyD, "D"),
+    (KeyCode::KeyE, "E"), (KeyCode::KeyF, "F"), (KeyCode::KeyG, "G"), (KeyCode::KeyH, "H"),
+    (KeyCode::KeyI, "I"), (KeyCode::KeyJ, "J"), (KeyCode::KeyK, "K"), (KeyCode::KeyL, "L"),
+    (KeyCode::KeyM, "M"), (KeyCode::KeyN, "N"), (KeyCode::KeyO, "O"), (KeyCode::KeyP, "P"),
+    (KeyCode::KeyQ, "Q"), (KeyCode::KeyR, "R"), (KeyCode::KeyS, "S"), (KeyCode::KeyT, "T"),
+    (KeyCode::KeyU, "U"), (KeyCode::KeyV, "V"), (KeyCode::KeyW, "W"), (KeyCode::KeyX, "X"),
+    (KeyCode::KeyY, "Y"), (KeyCode::KeyZ, "Z"),
+    (KeyCode::Digit0, "0"), (KeyCode::Digit1, "1"), (KeyCode::Digit2, "2"), (KeyCode::Digit3, "3"),
+    (KeyCode::Digit4, "4"), (KeyCode::Digit5, "5"), (KeyCode::Digit6, "6"), (KeyCode::Digit7, "7"),
+    (KeyCode::Digit8, "8"), (KeyCode::Digit9, "9"),
+    (KeyCode::F1, "F1"), (KeyCode::F2, "F2"), (KeyCode::F4, "F4"), (KeyCode::F5, "F5"),
+    (KeyCode::F6, "F6"), (KeyCode::F7, "F7"), (KeyCode::F8, "F8"), (KeyCode::F9, "F9"),
+    (KeyCode::F10, "F10"),
+    (KeyCode::Space, "Espace"), (KeyCode::Tab, "Tab"), (KeyCode::CapsLock, "Verr Maj"),
+    (KeyCode::ShiftLeft, "Maj G"), (KeyCode::ShiftRight, "Maj D"),
+    (KeyCode::ControlLeft, "Ctrl G"), (KeyCode::ControlRight, "Ctrl D"),
+    (KeyCode::AltLeft, "Alt"), (KeyCode::AltRight, "Alt Gr"),
+    (KeyCode::Enter, "Entree"), (KeyCode::Backspace, "Retour"),
+    (KeyCode::ArrowUp, "Haut"), (KeyCode::ArrowDown, "Bas"),
+    (KeyCode::ArrowLeft, "Fleche G"), (KeyCode::ArrowRight, "Fleche D"),
+    (KeyCode::Backquote, "²"), (KeyCode::Minus, "-"), (KeyCode::Equal, "="),
+    (KeyCode::BracketLeft, "["), (KeyCode::BracketRight, "]"), (KeyCode::Semicolon, ";"),
+    (KeyCode::Quote, "'"), (KeyCode::Comma, ","), (KeyCode::Period, "."), (KeyCode::Slash, "/"),
+    (KeyCode::Backslash, "\\"), (KeyCode::IntlBackslash, "<"),
+    (KeyCode::Insert, "Inser"), (KeyCode::Delete, "Suppr"), (KeyCode::Home, "Debut"),
+    (KeyCode::End, "Fin"), (KeyCode::PageUp, "Page Haut"), (KeyCode::PageDown, "Page Bas"),
+    (KeyCode::Numpad0, "Pav 0"), (KeyCode::Numpad1, "Pav 1"), (KeyCode::Numpad2, "Pav 2"),
+    (KeyCode::Numpad3, "Pav 3"), (KeyCode::Numpad4, "Pav 4"), (KeyCode::Numpad5, "Pav 5"),
+    (KeyCode::Numpad6, "Pav 6"), (KeyCode::Numpad7, "Pav 7"), (KeyCode::Numpad8, "Pav 8"),
+    (KeyCode::Numpad9, "Pav 9"),
+];
+
+const BUTTONS: &[(MouseButton, &str, &str)] = &[
+    (MouseButton::Left, "Left", "Clic G"),
+    (MouseButton::Right, "Right", "Clic D"),
+    (MouseButton::Middle, "Middle", "Clic molette"),
+    (MouseButton::Back, "Back", "Souris 4"),
+    (MouseButton::Forward, "Forward", "Souris 5"),
+];
+
+/// Touches qu'on peut assigner (Échap, F3, F11 et F12 sont réservées).
+pub fn is_bindable(key: KeyCode) -> bool {
+    KEYS.iter().any(|(k, _)| *k == key)
+}
+
+pub fn is_bindable_button(button: MouseButton) -> bool {
+    BUTTONS.iter().any(|(b, _, _)| *b == button)
+}
+
+/// Nom affiché : on privilégie le caractère réel de la touche (AZERTY, QWERTZ…).
+pub fn bind_label(input: &Input, bind: Bind) -> String {
+    match bind {
+        Bind::Key(k) => {
+            let fixed = KEYS.iter().find(|(key, _)| *key == k).map(|(_, n)| *n).unwrap_or("?");
+            let is_char = fixed.chars().count() == 1;
+            match input.key_label(k) {
+                Some(l) if is_char => l.to_string(),
+                _ => fixed.to_string(),
+            }
+        }
+        Bind::Mouse(b) => BUTTONS.iter().find(|(x, _, _)| *x == b).map_or("?", |(_, _, n)| n).to_string(),
+    }
+}
+
+fn bind_to_string(bind: Bind) -> String {
+    match bind {
+        Bind::Key(k) => format!("Key:{k:?}"),
+        Bind::Mouse(b) => format!("Mouse:{}", BUTTONS.iter().find(|(x, _, _)| *x == b).map_or("Left", |(_, n, _)| n)),
+    }
+}
+
+fn parse_bind(s: &str) -> Option<Bind> {
+    if let Some(name) = s.strip_prefix("Key:") {
+        KEYS.iter().find(|(k, _)| format!("{k:?}") == name).map(|(k, _)| Bind::Key(*k))
+    } else if let Some(name) = s.strip_prefix("Mouse:") {
+        BUTTONS.iter().find(|(_, n, _)| *n == name).map(|(b, _, _)| Bind::Mouse(*b))
+    } else {
+        None
+    }
+}

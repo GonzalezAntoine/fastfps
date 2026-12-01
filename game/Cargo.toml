@@ -1,0 +1,10 @@
+[package]
+name = "fastfps"
+description = "Démo FPS low-poly construite sur fastfps-engine"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+fastfps-engine = { path = "../engine" }
+log.workspace = true
+env_logger.workspace = true

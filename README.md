@@ -1,0 +1,165 @@
+# FastFPS
+
+Un petit moteur de jeu en Rust pensé pour les **FPS en low-poly**, avec une démo jouable.
+
+- `engine/` : le moteur (`fastfps-engine`) — wgpu + winit + glam
+- `game/` : la démo (`fastfps`), une arène avec des cibles à abattre
+
+## Prérequis (Windows)
+
+Rust sur Windows utilise par défaut le linker de Microsoft. Dans **Visual Studio Installer**,
+modifie Visual Studio 2022 et coche la charge de travail **« Développement Desktop en C++ »**
+(elle installe MSVC et le Windows SDK). Ensuite :
+
+```powershell
+cargo run --release -p fastfps
+```
+
+> Lance la compilation depuis PowerShell : dans Git Bash, la commande `link` de Git masque
+> celle de MSVC et l'édition de liens échoue.
+
+## Builds à distribuer
+
+| Plateforme | Commande | Résultat |
+|---|---|---|
+| Windows (sur un PC Windows) | `.\scripts\build-windows.ps1` | `dist\FastFPS-<version>-windows-x64.zip` |
+| macOS (sur un Mac) | `bash scripts/build-macos.sh` | `dist/FastFPS-<version>-macos.dmg` (Intel + Apple Silicon) |
+| Les deux, dans le cloud | GitHub Actions (`.github/workflows/builds.yml`) | fichiers téléchargeables, ou Release GitHub |
+
+Un build macOS ne peut pas être produit depuis Windows (il faut les outils d'Apple). Le plus simple :
+pousser le projet sur GitHub, puis **Actions > Builds > Run workflow** ; les machines Windows et macOS
+de GitHub fabriquent les deux paquets. Pousser un tag `v0.1.0` crée en plus une page de Release
+avec les deux fichiers.
+
+Le jeu n'est pas signé : Windows (SmartScreen) et macOS (Gatekeeper) affichent un avertissement
+au premier lancement — la marche à suivre est dans `packaging/LISEZMOI.txt`, livré avec le jeu.
+Les réglages et captures sont dans `%APPDATA%\FastFPS` (Windows) ou
+`~/Library/Application Support/FastFPS` (macOS).
+
+## Commandes de la démo
+
+Toutes modifiables dans **Paramètres > Touches** (clic sur une touche, puis appuie sur la nouvelle).
+
+| Action | Touche par défaut |
+|---|---|
+| Se déplacer | Z Q S D |
+| Sauter / double saut / wall jump | Espace |
+| Sprint | Maj gauche |
+| Accroupi / glissade | Ctrl gauche |
+| Dash | E |
+| Flash | F |
+| Tirer | Clic gauche |
+| Menu pause | Échap |
+| Debug des collisions | F3 |
+| Plein écran | F11 |
+| Capture d'écran (.bmp) | F12 |
+
+Les touches sont **physiques** : le code écrit `KeyCode::KeyW`, ce qui correspond au Z d'un clavier AZERTY.
+Le menu affiche le vrai nom des touches (disposition AZERTY détectée automatiquement).
+
+## Ambiance : « Sous l'éclipse »
+
+Univers dark fantasy original : une cour de château en ruine sous un soleil noir.
+- **Ciel** : éclipse (disque noir + couronne incandescente), nuages qui tournent en spirale
+  autour du soleil, brouillard rouge sang — réglé dans `eclipse_environment()` (`game/src/main.rs`).
+- **Décor** : remparts crénelés, colonnes gothiques brisées, caisses cerclées de fer, autel,
+  monolithes d'obsidienne, arbres morts, pieux, os, squelettes géants, épées colossales plantées
+  dans les collines, bassins de lave, braseros — tout est dans `game/src/models.rs`.
+- **Lumières** : flammes vacillantes, lave, runes des tremplins, yeux, éclair du canon.
+- **Arme** : canon à main à double canon, runes rougeoyantes, tenu par un gantelet d'armure.
+- **Cibles** : yeux démoniaques qui suivent le joueur du regard.
+- Braises flottantes (selon « Détails du décor »), vignette rouge sombre, menus noir / os / sang.
+
+## Mécaniques de déplacement
+
+- **Glissade** : en courant vite, appuie sur Accroupi → boost de vitesse, accélère dans les descentes.
+  Sauter pendant une glissade garde toute la vitesse.
+- **Double saut** : un saut supplémentaire en l'air, qui permet aussi de changer de direction.
+- **Wall run** : saute contre un mur en courant le long → tu cours dessus (gravité réduite, ~1,6 s).
+- **Wall jump** : Sauter contre un mur repousse vers l'extérieur. Pas deux fois de suite sur le même
+  mur, mais on peut enchaîner entre deux murs face à face (la « cheminée »).
+- **Escalade** : en l'air, pousse vers un rebord à portée de main → tu te hisses dessus.
+- **Dash** (2 charges, 1,6 s de recharge) : bond rapide dans la direction du déplacement.
+- **Flash** (6 s de recharge) : téléportation instantanée de 7,5 m, façon League of Legends :
+  traverse les murs fins, mais n'atterrit jamais dans un obstacle.
+- **Tremplins** (disques bleus) : projettent en l'air.
+
+La zone de parkour est autour de l'arène : couloir de wall run au nord, cheminée à wall jump
+à l'est, tour d'escalade et tremplin à l'ouest. Des cibles attendent en haut de chaque parcours.
+
+Les réglages (vitesse, hauteur de saut, durée du wall run…) sont dans `MoveSettings`
+(`engine/src/character.rs`), les capacités (dash, flash) en haut de `game/src/main.rs`.
+
+## Paramètres
+
+Menu **Paramètres** (sauvegardé dans `settings.cfg`) :
+- **Souris** : sensibilité, inversion de l'axe vertical, taille et couleur du réticule (avec aperçu) ;
+- **Touches** : réassignation de toutes les actions (clavier ou boutons de souris) ;
+- **Graphismes** : champ de vision, anti-aliasing (MSAA), distance d'affichage, détails du décor
+  (herbe, nuages), plein écran, arme, balancement de la vue, FOV dynamique, inclinaison en wall run ;
+- **Performances** : VSync, limite d'images par seconde, affichage des FPS et de la vitesse,
+  statistiques de rendu en direct.
+
+## Ce que fait le moteur
+
+**Boucle de jeu** (`app.rs`) — trait `Game` avec `init`, `update` (une fois par image),
+`fixed_update` (60 Hz fixes, pour la physique) et `render`. Interpolation entre les pas fixes
+(`ctx.time().alpha()`) pour un affichage fluide quel que soit le taux d'images.
+
+**Rendu** (`render/`)
+- flat shading (normales par face), couleurs par sommet × teinte par objet ;
+- soleil + lumière ambiante hémisphérique (ciel/sol) + brouillard qui se fond dans l'horizon ;
+- ciel en dégradé avec disque solaire ;
+- **instanciation automatique** : tous les objets qui partagent un mesh sont dessinés en un seul appel ;
+- frustum culling, MSAA x4, rendu en sRGB ;
+- viewmodel (arme en main) rendu dans une seconde passe : il ne traverse jamais les murs ;
+- lignes 3D (debug, traçantes) et rectangles 2D (réticule, HUD) ;
+- capture d'écran en BMP ;
+- jusqu'à 24 lumières ponctuelles, ciel d'éclipse avec nuages procéduraux, étalonnage
+  (saturation, contraste, exposition), dégradés et vignette en interface ;
+- texte (police pixel intégrée) et widgets d'interface (`ui.rs` : boutons, curseurs, interrupteurs, listes) ;
+- VSync, MSAA et limite de FPS modifiables en jeu.
+
+**Meshes** (`mesh.rs`) — `cuboid`, `plane`, `ramp`, `icosphere`, `cylinder`, `cone`, `terrain`
+(à partir d'une fonction de hauteur), `jittered` (rochers), `MeshBuilder` pour composer des modèles.
+
+**Physique** (`physics.rs`)
+- `CollisionWorld` : colliders en triangles (le mesh visuel sert de collision), grille
+  d'accélération pour les gros meshes, colliders déplaçables, raycast avec donnée `user` ;
+- `CharacterController` (`character.rs`) : capsule, accélération et friction façon Quake,
+  sprint, saut avec *coyote time*, double saut, accroupi, glissade, wall run, wall jump,
+  escalade de rebords, dash, blink ; pentes praticables, collage au sol en descente.
+  16 tests automatiques : `cargo test -p fastfps-engine`.
+
+**Utilitaires** — `Input` (clavier/souris, capture du curseur), `Camera` FPS, `Transform`,
+`Color` (saisie en hex sRGB), `noise` (bruit fractal, RNG déterministe).
+
+## Exemple minimal
+
+```rust
+use fastfps_engine::prelude::*;
+
+struct MonJeu { cube: MeshId }
+
+impl Game for MonJeu {
+    fn init(ctx: &mut Context) -> Self {
+        let cube = ctx.create_mesh(&MeshData::cuboid(Vec3::ONE, Color::hex(0xff8a3d)));
+        MonJeu { cube }
+    }
+
+    fn render(&mut self, ctx: &mut Context, frame: &mut Frame) {
+        let t = ctx.time().elapsed();
+        frame.camera.position = vec3(0.0, 1.0, 4.0);
+        frame.draw(self.cube, Transform::IDENTITY.with_yaw(t), Color::WHITE);
+    }
+}
+
+fn main() {
+    fastfps_engine::app::run::<MonJeu>(EngineConfig::default()).unwrap();
+}
+```
+
+## Pistes pour la suite
+
+Ombres (shadow map du soleil), texte à l'écran, sons (`kira` ou `rodio`), chargement de
+modèles `.glb` (Blender → glTF), ennemis avec IA simple, escaliers (step-up), éditeur de niveau.

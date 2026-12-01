@@ -1,0 +1,13 @@
+[package]
+name = "fastfps-engine"
+description = "Petit moteur 3D low-poly orienté FPS (wgpu + winit)"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+wgpu.workspace = true
+winit.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+log.workspace = true

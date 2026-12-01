@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["engine", "game"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+wgpu = "24"
+winit = "0.30"
+glam = "0.29"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+log = "0.4"
+env_logger = "0.11"
+
+# Le code du jeu reste rapide à compiler, mais les dépendances (wgpu, naga...)
+# sont optimisées même en debug : sinon le rendu rame fortement.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# Builds distribués : plus lents à compiler, mais exécutable plus petit et plus rapide.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

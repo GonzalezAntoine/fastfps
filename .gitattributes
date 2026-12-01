@@ -1,0 +1,2 @@
+# Les scripts shell doivent garder des fins de ligne Unix (sinon ils échouent sur macOS).
+*.sh text eol=lf

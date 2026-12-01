@@ -1,0 +1,39 @@
+FASTFPS — Sous l'éclipse
+========================
+
+Lancer le jeu
+-------------
+Windows : double-cliquez sur FastFPS.exe.
+  Au premier lancement, Windows peut afficher « Windows a protégé votre ordinateur »
+  (le jeu n'est pas signé par un éditeur reconnu) : cliquez sur
+  « Informations complémentaires » puis « Exécuter quand même ».
+
+macOS : glissez FastFPS dans le dossier Applications, puis lancez-le.
+  Au premier lancement, macOS peut refuser d'ouvrir l'app (développeur non identifié) :
+  faites clic droit sur FastFPS > Ouvrir, puis confirmez « Ouvrir ».
+  Si macOS indique que l'app est « endommagée », ouvrez le Terminal et tapez :
+      xattr -cr /Applications/FastFPS.app
+
+Configuration conseillée : une carte graphique compatible DirectX 12 / Vulkan (Windows)
+ou n'importe quel Mac sous macOS 11 ou plus récent (Intel ou Apple Silicon).
+
+Commandes (modifiables dans Paramètres > Touches)
+-------------------------------------------------
+  Z Q S D ........ se déplacer
+  Espace ......... sauter (double saut en l'air, wall jump contre un mur)
+  Maj gauche ..... sprint
+  Ctrl gauche .... s'accroupir / glisser (en courant)
+  E .............. dash
+  F .............. flash (téléportation courte)
+  Clic gauche .... tirer
+  Échap .......... menu / pause
+  F11 ............ plein écran
+  F12 ............ capture d'écran
+
+Astuces : cours le long d'un mur pour faire un wall run, saute contre un rebord en
+avançant pour l'escalader, marche sur les cercles de runes pour être projeté en l'air.
+
+Réglages et captures
+--------------------
+Windows : %APPDATA%\FastFPS
+macOS   : ~/Library/Application Support/FastFPS

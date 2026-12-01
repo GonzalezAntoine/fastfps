@@ -7,19 +7,22 @@
 // En release sous Windows : pas de fenêtre de console à côté du jeu.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod challenge;
 mod level;
 mod menu;
 mod models;
 mod settings;
+mod speedrun;
 
 use std::f32::consts::TAU;
 
 use fastfps_engine::noise::Rng;
 use fastfps_engine::prelude::*;
 use level::Level;
-use menu::{Menu, PerfInfo, Screen};
+use menu::{Menu, MenuInfo, PerfInfo, Screen};
 use models::MUZZLE;
 use settings::{bind_label, Action, Settings, VIEW_DISTANCES};
+use speedrun::{format_delta, format_time, Records, Results, Run, SplitPopup};
 
 /// Bit qui marque les colliders de cibles ; les 32 bits bas contiennent l'index.
 const TAG_TARGET: u64 = 1 << 32;
@@ -35,6 +38,10 @@ const DASH_CHARGES: f32 = 2.0;
 const DASH_RECHARGE: f32 = 1.6;
 const FLASH_DISTANCE: f32 = 7.5;
 const FLASH_COOLDOWN: f32 = 6.0;
+/// En défi, le flash revient plus vite (on doit ressortir de la crypte).
+const FLASH_COOLDOWN_CHALLENGE: f32 = 3.0;
+/// Portée de l'arme en défi : il faut s'approcher des cibles.
+const CHALLENGE_RANGE: f32 = 32.0;
 const JUMP_BUFFER: f32 = 0.15;
 
 struct Target {
@@ -102,7 +109,42 @@ fn eclipse_environment() -> Environment {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Arène libre : cibles qui réapparaissent, score.
+    Arena,
+    /// Défi chronométré « Le Calvaire ».
+    Challenge,
+}
+
+/// Un niveau chargé, avec son monde de collision et ses cibles.
+struct Stage {
+    world: CollisionWorld,
+    level: Level,
+    targets: Vec<Target>,
+}
+
+fn make_targets(level: &Level) -> Vec<Target> {
+    let palette = [0xff3b1f, 0xffb22e, 0xff2a6a, 0x9bff3a, 0xc04dff].map(Color::hex);
+    level
+        .target_spots
+        .iter()
+        .enumerate()
+        .map(|(i, &home)| Target {
+            home,
+            position: home,
+            phase: i as f32 * 1.7,
+            color: palette[i % palette.len()],
+            collider: None,
+            respawn_in: 0.0,
+        })
+        .collect()
+}
+
 struct FpsGame {
+    // Niveau actif (l'autre est rangé dans `stash`)
+    mode: Mode,
+    stash: Stage,
     world: CollisionWorld,
     level: Level,
     meshes: Meshes,
@@ -117,6 +159,12 @@ struct FpsGame {
 
     settings: Settings,
     menu: Menu,
+
+    // Speedrun
+    records: Records,
+    run: Run,
+    results: Option<Results>,
+    death_flash: f32,
 
     // Entrées / capacités
     jump_buffer: f32,
@@ -151,6 +199,84 @@ fn apply_settings(ctx: &mut Context, s: &mut Settings) {
 }
 
 impl FpsGame {
+    fn flash_cooldown_max(&self) -> f32 {
+        if self.mode == Mode::Challenge { FLASH_COOLDOWN_CHALLENGE } else { FLASH_COOLDOWN }
+    }
+
+    /// Lance (ou relance) un mode depuis le début.
+    fn start(&mut self, mode: Mode) {
+        // Une course abandonnée compte quand même pour les meilleurs segments.
+        if self.mode == Mode::Challenge && !self.run.finished && !self.run.splits.is_empty() {
+            self.records.update_gold(&self.run.splits);
+            self.records.save();
+        }
+        if mode != self.mode {
+            std::mem::swap(&mut self.world, &mut self.stash.world);
+            std::mem::swap(&mut self.level, &mut self.stash.level);
+            std::mem::swap(&mut self.targets, &mut self.stash.targets);
+            self.mode = mode;
+        }
+        for i in 0..self.targets.len() {
+            if let Some(id) = self.targets[i].collider.take() {
+                self.world.remove(id);
+            }
+            self.spawn_target(i);
+        }
+        self.player.teleport(self.level.spawn);
+        self.camera.yaw = self.level.spawn_yaw;
+        self.camera.pitch = 0.0;
+        self.dash_charges = DASH_CHARGES;
+        self.flash_cooldown = 0.0;
+        self.jump_buffer = 0.0;
+        self.particles.clear();
+        self.tracers.clear();
+        self.score = 0;
+        self.shots = 0;
+        self.hits = 0;
+        self.run = Run::default();
+        self.results = None;
+        self.menu.screen = Screen::Hidden;
+        self.menu.started = true;
+    }
+
+    /// Une cible du défi vient d'être détruite : temps intermédiaire, fin de course éventuelle.
+    fn challenge_split(&mut self) {
+        self.run.running = true;
+        let t = self.run.time;
+        self.run.splits.push(t);
+        let index = self.run.splits.len() - 1;
+        self.run.popup = Some(SplitPopup {
+            index,
+            time: t,
+            delta: self.records.delta(index, t),
+            gold: self.records.is_gold(index, &self.run.splits),
+            shown: 0.0,
+        });
+        if self.run.splits.len() == self.targets.len() {
+            self.run.finished = true;
+            self.run.running = false;
+            let previous_best = self.records.best();
+            let rank = self.records.submit(t, self.run.deaths, &self.run.splits);
+            self.records.save();
+            self.results = Some(Results { time: t, deaths: self.run.deaths, rank, previous_best });
+        }
+    }
+
+    /// Astuce de la zone où se trouve le joueur, avec le nom des touches.
+    fn current_hint(&self, input: &Input) -> Option<String> {
+        let p = self.player.position;
+        let (_, _, text) = self.level.hints.iter().find(|(c, r, _)| {
+            Vec3::new(p.x - c.x, 0.0, p.z - c.z).length() < *r && (p.y - c.y).abs() < 4.0
+        })?;
+        let key = |a: Action| bind_label(input, self.settings.bind(a));
+        Some(
+            text.replace("{dash}", &key(Action::Dash))
+                .replace("{flash}", &key(Action::Flash))
+                .replace("{jump}", &key(Action::Jump))
+                .replace("{crouch}", &key(Action::Crouch)),
+        )
+    }
+
     fn spawn_target(&mut self, i: usize) {
         let t = &mut self.targets[i];
         t.position = t.home;
@@ -214,13 +340,19 @@ impl FpsGame {
         let muzzle = self.view_model_matrix().transform_point3(MUZZLE);
         self.recoil = (self.recoil + 0.2).min(1.6);
 
-        let end = match self.world.raycast(&ray, 400.0) {
+        let challenge = self.mode == Mode::Challenge;
+        let range = if challenge { CHALLENGE_RANGE } else { 400.0 };
+        let end = match self.world.raycast(&ray, range) {
             Some(hit) if hit.user & TAG_TARGET != 0 => {
                 let i = (hit.user & 0xffff_ffff) as usize;
                 if let Some(id) = self.targets[i].collider.take() {
                     self.world.remove(id);
                 }
-                self.targets[i].respawn_in = RESPAWN_DELAY;
+                // En défi, une cible détruite le reste.
+                self.targets[i].respawn_in = if challenge { f32::INFINITY } else { RESPAWN_DELAY };
+                if challenge && !self.run.finished {
+                    self.challenge_split();
+                }
                 let (pos, color) = (self.targets[i].position, self.targets[i].color);
                 self.burst(pos, Vec3::Y, 18, Color::hex(0x6a0a0a), 7.0, 18.0);
                 self.burst(pos, Vec3::Y, 12, color, 5.0, 6.0);
@@ -233,7 +365,7 @@ impl FpsGame {
                 self.burst(hit.point, hit.normal, 7, Color::hex(0xffa040), 4.5, 18.0);
                 hit.point
             }
-            None => ray.at(400.0),
+            None => ray.at(range),
         };
         self.tracers.push(Tracer { from: muzzle, to: end, life: TRACER_LIFE });
     }
@@ -259,7 +391,7 @@ impl FpsGame {
         let dir = if wish == Vec3::ZERO { self.camera.flat_forward() } else { wish };
         let from = self.player.position + Vec3::Y;
         if let Some(to) = self.player.blink(&self.world, dir, FLASH_DISTANCE) {
-            self.flash_cooldown = FLASH_COOLDOWN;
+            self.flash_cooldown = self.flash_cooldown_max();
             self.screen_flash = 0.18;
             let gold = Color::hex(0xffb03b);
             self.burst(from, Vec3::Y, 18, gold, 3.0, -2.0);
@@ -303,11 +435,15 @@ impl FpsGame {
             frame.text_shadowed(14.0 * k, 12.0 * k, font, color, &format!("{fps:.0} FPS"));
         }
 
-        // Score (en haut à droite)
-        let accuracy = if self.shots > 0 { self.hits * 100 / self.shots } else { 0 };
-        let score = format!("Score {}   Precision {}%", self.score, accuracy);
-        let w = Frame::text_width(&score, font);
-        frame.text_shadowed(screen.x - w - 14.0 * k, 12.0 * k, font, Color::WHITE, &score);
+        if self.mode == Mode::Arena {
+            // Score (en haut à droite)
+            let accuracy = if self.shots > 0 { self.hits * 100 / self.shots } else { 0 };
+            let score = format!("Score {}   Precision {}%", self.score, accuracy);
+            let w = Frame::text_width(&score, font);
+            frame.text_shadowed(screen.x - w - 14.0 * k, 12.0 * k, font, Color::WHITE, &score);
+        } else {
+            self.draw_speedrun_hud(ctx, frame, k, font);
+        }
 
         // État du mouvement + vitesse (sous le réticule)
         let mut y = c.y + 34.0 * k;
@@ -338,7 +474,7 @@ impl FpsGame {
             let ready_fraction = if i == 0 {
                 (self.dash_charges / DASH_CHARGES).min(1.0)
             } else {
-                1.0 - (self.flash_cooldown / FLASH_COOLDOWN).clamp(0.0, 1.0)
+                1.0 - (self.flash_cooldown / self.flash_cooldown_max()).clamp(0.0, 1.0)
             };
             let ready = if i == 0 { self.dash_charges >= 1.0 } else { self.flash_cooldown <= 0.0 };
             let accent = if i == 0 { Color::hex(0xff3b2f) } else { Color::hex(0xffb03b) };
@@ -385,6 +521,74 @@ impl FpsGame {
         if self.screen_flash > 0.0 {
             frame.ui_rect(0.0, 0.0, screen.x, screen.y, Color::hex(0xffd29a).with_alpha(self.screen_flash * 2.0));
         }
+        if self.death_flash > 0.0 {
+            frame.ui_rect(0.0, 0.0, screen.x, screen.y, Color::hex(0x6a0000).with_alpha(self.death_flash * 1.5));
+        }
+    }
+
+    /// Chrono, cibles restantes, record, splits et astuces du défi.
+    fn draw_speedrun_hud(&self, ctx: &Context, frame: &mut Frame, k: f32, font: f32) {
+        let screen = frame.screen_size();
+        let cx = screen.x * 0.5;
+        let gold = Color::hex(0xffc94a);
+        let bone = Color::hex(0xe8dcc4);
+
+        // Chrono
+        let big = (4.0 * k).round();
+        let time = format_time(self.run.time);
+        let color = if self.run.finished { gold } else if self.run.running { Color::WHITE } else { bone.with_alpha(0.6) };
+        let w = Frame::text_width(&time, big);
+        frame.ui_rect(cx - w * 0.5 - 14.0 * k, 8.0 * k, w + 28.0 * k, 40.0 * k, Color::hex(0x0c0809).with_alpha(0.7));
+        frame.text_shadowed(cx - w * 0.5, 14.0 * k, big, color, &time);
+
+        // Cibles + record (à droite)
+        let done = self.run.splits.len();
+        let total = self.targets.len();
+        let line1 = format!("Cibles {done}/{total}   Morts {}", self.run.deaths);
+        let line2 = match self.records.best() {
+            Some(b) => format!("Record {}", format_time(b)),
+            None => "Pas encore de record".to_string(),
+        };
+        for (i, line) in [line1, line2].iter().enumerate() {
+            let w = Frame::text_width(line, font);
+            frame.text_shadowed(screen.x - w - 14.0 * k, (12.0 + i as f32 * 16.0) * k, font, Color::WHITE, line);
+        }
+
+        // Dernier split
+        if let Some(p) = &self.run.popup {
+            if p.shown < 3.0 {
+                let alpha = (3.0 - p.shown).min(1.0);
+                let (delta_text, delta_color) = match p.delta {
+                    _ if p.gold => (p.delta.map_or("meilleur segment".into(), format_delta), gold),
+                    Some(d) if d <= 0.0 => (format_delta(d), Color::hex(0x5dff7a)),
+                    Some(d) => (format_delta(d), Color::hex(0xff5d5d)),
+                    None => (String::new(), Color::WHITE),
+                };
+                let text = format!("Cible {}  {}", p.index + 1, format_time(p.time));
+                let full = format!("{text}   {delta_text}");
+                let w = Frame::text_width(&full, font);
+                let x = cx - w * 0.5;
+                let y = 56.0 * k;
+                frame.text_shadowed(x, y, font, Color::WHITE.with_alpha(alpha), &text);
+                let tw = Frame::text_width(&format!("{text}   "), font);
+                frame.text_shadowed(x + tw, y, font, delta_color.with_alpha(alpha), &delta_text);
+            }
+        }
+        if !self.run.running && !self.run.finished {
+            let msg = "Le chrono demarre au premier mouvement";
+            let w = Frame::text_width(msg, font);
+            frame.text_shadowed(cx - w * 0.5, 56.0 * k, font, bone.with_alpha(0.8), msg);
+        }
+
+        // Astuce de la zone
+        if self.settings.show_hints {
+            if let Some(hint) = self.current_hint(ctx.input()) {
+                let w = Frame::text_width(&hint, font);
+                let y = screen.y - 140.0 * k;
+                frame.ui_rect(cx - w * 0.5 - 12.0 * k, y - 8.0 * k, w + 24.0 * k, 30.0 * k, Color::hex(0x0c0809).with_alpha(0.75));
+                frame.text_shadowed(cx - w * 0.5, y, font, bone, &hint);
+            }
+        }
     }
 }
 
@@ -408,21 +612,15 @@ impl Game for FpsGame {
             flash: ctx.create_mesh(&MeshData::icosphere(1.0, 0, Color::WHITE)),
         };
 
-        // Couleurs des iris
-        let palette = [0xff3b1f, 0xffb22e, 0xff2a6a, 0x9bff3a, 0xc04dff].map(Color::hex);
-        let targets = level
-            .target_spots
-            .iter()
-            .enumerate()
-            .map(|(i, &home)| Target {
-                home,
-                position: home,
-                phase: i as f32 * 1.7,
-                color: palette[i % palette.len()],
-                collider: None,
-                respawn_in: 0.0,
-            })
-            .collect();
+        let targets = make_targets(&level);
+
+        // Le défi est construit dès le départ et rangé de côté.
+        let stash = {
+            let mut world = CollisionWorld::new();
+            let level = challenge::build(Some(ctx), &mut world);
+            let targets = make_targets(&level);
+            Stage { world, level, targets }
+        };
 
         let mut player = CharacterController::new(level.spawn);
         player.settings.sprint_speed = 10.5;
@@ -443,6 +641,12 @@ impl Game for FpsGame {
         }
 
         let mut game = Self {
+            mode: Mode::Arena,
+            stash,
+            records: Records::load(),
+            run: Run::default(),
+            results: None,
+            death_flash: 0.0,
             world,
             meshes,
             target_data,
@@ -479,8 +683,20 @@ impl Game for FpsGame {
             game.spawn_target(i);
         }
 
-        // Test : FASTFPS_VIEW=game@x,z,yaw,pitch place la caméra pour une capture.
-        if let Some(spec) = game.auto_screenshot.as_ref().and_then(|(_, v)| v.strip_prefix("game@")) {
+        // Tests : FASTFPS_VIEW=challenge[@x,z,yaw,pitch] | records | results
+        let view = game.auto_screenshot.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
+        if view.starts_with("challenge") {
+            game.start(Mode::Challenge);
+        }
+        if view == "records" {
+            game.menu.screen = Screen::Records;
+            game.menu.started = false;
+        }
+        if view == "results" {
+            game.start(Mode::Challenge);
+            game.results = Some(Results { time: 83.42, deaths: 2, rank: Some(0), previous_best: Some(91.1) });
+        }
+        if let Some(spec) = view.strip_prefix("game@").or_else(|| view.strip_prefix("challenge@")) {
             let n: Vec<f32> = spec.split(',').filter_map(|v| v.parse().ok()).collect();
             if n.len() >= 3 {
                 let ray = Ray::new(vec3(n[0], 500.0, n[1]), Vec3::NEG_Y);
@@ -518,6 +734,26 @@ impl Game for FpsGame {
 
         // Effets qui s'estompent même en pause
         self.screen_flash = (self.screen_flash - dt).max(0.0);
+        self.death_flash = (self.death_flash - dt).max(0.0);
+        if let Some(p) = &mut self.run.popup {
+            p.shown += dt;
+        }
+
+        // Écran de fin de course : la partie est figée.
+        if self.results.is_some() {
+            if ctx.cursor_grabbed() {
+                ctx.set_cursor_grab(false);
+            }
+            if self.settings.pressed(ctx.input(), Action::Restart) {
+                self.start(Mode::Challenge);
+                ctx.set_cursor_grab(true);
+            } else if ctx.input().key_pressed(KeyCode::Escape) {
+                self.results = None;
+                self.menu.open();
+            }
+            ctx.set_status("Defi termine");
+            return;
+        }
 
         if self.menu.is_open() {
             if ctx.cursor_grabbed() {
@@ -534,7 +770,21 @@ impl Game for FpsGame {
             return;
         }
 
+        // Recommencer le défi instantanément
+        if self.mode == Mode::Challenge && self.settings.pressed(ctx.input(), Action::Restart) {
+            self.start(Mode::Challenge);
+            return;
+        }
+
         let input = ctx.input();
+        if self.mode == Mode::Challenge && !self.run.finished {
+            let any = [Action::Dash, Action::Flash, Action::Fire, Action::Jump]
+                .iter()
+                .any(|a| self.settings.pressed(input, *a));
+            if any {
+                self.run.running = true;
+            }
+        }
         let d = input.mouse_delta() * self.settings.radians_per_count();
         let pitch_sign = if self.settings.invert_y { 1.0 } else { -1.0 };
         self.camera.rotate(d.x, d.y * pitch_sign);
@@ -580,18 +830,34 @@ impl Game for FpsGame {
         }
         self.tracers.retain(|t| t.life > 0.0);
 
-        let accuracy = if self.shots > 0 { self.hits * 100 / self.shots } else { 0 };
-        ctx.set_status(format!("Score {} | Precision {}%", self.score, accuracy));
+        match self.mode {
+            Mode::Arena => {
+                let accuracy = if self.shots > 0 { self.hits * 100 / self.shots } else { 0 };
+                ctx.set_status(format!("Score {} | Precision {}%", self.score, accuracy));
+            }
+            Mode::Challenge => ctx.set_status(format!("Defi {}", format_time(self.run.time))),
+        }
     }
 
     fn fixed_update(&mut self, ctx: &mut Context) {
-        if self.menu.is_open() {
+        if self.menu.is_open() || self.results.is_some() {
             return; // jeu en pause
         }
         let dt = ctx.time().fixed_delta();
         let input = ctx.input();
 
         let (wish, forward) = self.wish(input);
+
+        // Chrono du défi : démarre au premier mouvement, compté à pas fixe (donc
+        // indépendant des FPS et figé pendant la pause).
+        if self.mode == Mode::Challenge && !self.run.finished {
+            if wish != Vec3::ZERO || self.jump_buffer > 0.0 {
+                self.run.running = true;
+            }
+            if self.run.running {
+                self.run.time += dt;
+            }
+        }
         let move_input = MoveInput {
             wish_dir: wish,
             sprint: self.settings.down(input, Action::Sprint) && forward > 0.0,
@@ -626,17 +892,38 @@ impl Game for FpsGame {
             }
         }
 
-        if self.player.position.y < -40.0 {
-            self.player.teleport(self.level.spawn);
+        // Checkpoints (on ne peut qu'avancer)
+        let feet = self.player.position;
+        for (i, (cp, _)) in self.level.checkpoints.iter().enumerate() {
+            let close = Vec3::new(feet.x - cp.x, 0.0, feet.z - cp.z).length() < 3.0 && (feet.y - cp.y).abs() < 2.5;
+            if close && i > self.run.checkpoint {
+                self.run.checkpoint = i;
+                self.screen_flash = self.screen_flash.max(0.06);
+            }
+        }
+
+        // Chute dans le vide / la lave
+        if self.player.position.y < self.level.kill_y {
+            let respawn = match self.mode {
+                Mode::Challenge => self.level.checkpoints.get(self.run.checkpoint).map_or(self.level.spawn, |c| c.0),
+                Mode::Arena => self.level.spawn,
+            };
+            self.player.teleport(respawn);
+            self.dash_charges = DASH_CHARGES;
+            if self.mode == Mode::Challenge {
+                self.run.deaths += 1;
+                self.death_flash = 0.35;
+            }
         }
 
         // Cibles : elles flottent (collider déplacé) et réapparaissent après un délai.
         let t = ctx.time().elapsed();
+        let bob = self.level.target_bob;
         for i in 0..self.targets.len() {
             let target = &mut self.targets[i];
             match target.collider {
                 Some(id) => {
-                    target.position = target.home + Vec3::Y * (t * 1.6 + target.phase).sin() * 0.45;
+                    target.position = target.home + Vec3::Y * (t * 1.6 + target.phase).sin() * bob;
                     self.world.set_transform(id, Mat4::from_translation(target.position));
                 }
                 None => {
@@ -692,6 +979,18 @@ impl Game for FpsGame {
             let m = Mat4::from_scale_rotation_translation(vec3(1.0, f * 1.2, 1.0), Quat::from_rotation_y(t * 2.0 + k), pos);
             frame.draw_emissive(self.level.flame_mesh, m, Color::WHITE, 1.0);
             frame.point_light(pos + Vec3::Y * 0.7, Color::hex(0xff6a2a), 2.4 * f, 12.0);
+        }
+        // Checkpoints du défi : le brasero s'allume quand on l'atteint
+        for (i, &(_, pos)) in self.level.checkpoints.iter().enumerate() {
+            if self.mode == Mode::Challenge && i <= self.run.checkpoint {
+                let k = i as f32 * 2.3;
+                let f = 0.85 + 0.15 * (t * 13.0 + k).sin() * (t * 7.3 + k * 2.0).sin();
+                let m = Mat4::from_scale_rotation_translation(vec3(1.0, f * 1.2, 1.0), Quat::from_rotation_y(t * 2.0 + k), pos);
+                frame.draw_emissive(self.level.flame_mesh, m, Color::WHITE, 1.0);
+                frame.point_light(pos + Vec3::Y * 0.7, Color::hex(0xff6a2a), 2.6 * f, 13.0);
+            } else {
+                frame.point_light(pos + Vec3::Y * 0.3, Color::hex(0x8a1a10), 0.6, 4.0);
+            }
         }
         // Lave
         for (i, &(pos, r)) in self.level.lava.iter().enumerate() {
@@ -778,23 +1077,48 @@ impl Game for FpsGame {
         }
 
         // --- Interface ---
+        if let Some(results) = self.results {
+            self.draw_hud(ctx, frame);
+            let restart_key = bind_label(ctx.input(), self.settings.bind(Action::Restart));
+            let (restart, to_menu) = self.menu.draw_results(ctx.input(), frame, &results, &self.records, &restart_key);
+            if restart {
+                self.start(Mode::Challenge);
+                ctx.set_cursor_grab(true);
+            } else if to_menu {
+                self.results = None;
+                self.menu.open();
+            }
+            return;
+        }
         if !self.menu.is_open() {
             self.draw_hud(ctx, frame);
             return;
         }
-        let perf = PerfInfo {
-            fps: ctx.time().fps(),
-            frame_ms: if ctx.time().fps() > 0.0 { 1000.0 / ctx.time().fps() } else { 0.0 },
-            stats: ctx.render_stats(),
-            msaa_options: ctx.supported_msaa(),
+        let info = MenuInfo {
+            perf: PerfInfo {
+                fps: ctx.time().fps(),
+                frame_ms: if ctx.time().fps() > 0.0 { 1000.0 / ctx.time().fps() } else { 0.0 },
+                stats: ctx.render_stats(),
+                msaa_options: ctx.supported_msaa(),
+            },
+            records: &self.records,
+            in_challenge: self.mode == Mode::Challenge,
+            challenge_targets: match self.mode {
+                Mode::Challenge => self.targets.len(),
+                Mode::Arena => self.stash.targets.len(),
+            },
         };
-        let result = self.menu.draw(ctx.input(), frame, &mut self.settings, &perf);
+        let result = self.menu.draw(ctx.input(), frame, &mut self.settings, &info);
         if result.changed {
             apply_settings(ctx, &mut self.settings);
         }
         if result.resume {
             self.menu.screen = Screen::Hidden;
             self.menu.started = true;
+            ctx.set_cursor_grab(true);
+        }
+        if result.start_challenge || result.start_arena {
+            self.start(if result.start_challenge { Mode::Challenge } else { Mode::Arena });
             ctx.set_cursor_grab(true);
         }
         if result.quit {

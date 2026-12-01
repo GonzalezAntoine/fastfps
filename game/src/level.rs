@@ -35,6 +35,17 @@ pub struct JumpPad {
 
 pub struct Level {
     pub props: Vec<Prop>,
+    /// Checkpoints : (point de réapparition, position de la flamme du brasero).
+    pub checkpoints: Vec<(Vec3, Vec3)>,
+    /// Sous cette altitude, le joueur réapparaît.
+    pub kill_y: f32,
+    /// Orientation de départ (radians).
+    pub spawn_yaw: f32,
+    /// Astuces affichées dans une zone (centre, rayon, texte). `{dash}`, `{flash}`… sont
+    /// remplacés par la touche choisie.
+    pub hints: Vec<(Vec3, f32, &'static str)>,
+    /// Amplitude du flottement des cibles.
+    pub target_bob: f32,
     pub pads: Vec<JumpPad>,
     pub pad_glow: MeshId,
     /// Position des flammes des braseros.
@@ -88,27 +99,36 @@ fn ground(world: &CollisionWorld, x: f32, z: f32) -> f32 {
         .map_or(0.0, |h| h.point.y)
 }
 
-struct Builder<'a, 'b> {
-    ctx: &'a mut Context<'b>,
-    world: &'a mut CollisionWorld,
-    props: Vec<Prop>,
+pub(crate) struct Builder<'a, 'b> {
+    /// `None` : construction sans GPU (tests de physique).
+    pub ctx: Option<&'a mut Context<'b>>,
+    pub world: &'a mut CollisionWorld,
+    pub props: Vec<Prop>,
 }
 
 impl Builder<'_, '_> {
+    /// Envoie un mesh au GPU (ou rien en mode test).
+    pub fn mesh(&mut self, data: &MeshData) -> MeshId {
+        match &mut self.ctx {
+            Some(ctx) => ctx.create_mesh(data),
+            None => MeshId::NONE,
+        }
+    }
+
     /// Objet affiché + collider (le mesh visuel sert de collision).
-    fn solid(&mut self, mesh: MeshId, data: &MeshData, transform: Mat4) {
+    pub fn solid(&mut self, mesh: MeshId, data: &MeshData, transform: Mat4) {
         self.world.add_mesh(data, transform, TAG_PROP);
         self.props.push(Prop { mesh, transform, tint: Color::WHITE, emissive: 0.0, detail: 0 });
     }
 
     /// Crée le mesh puis l'ajoute comme objet solide.
-    fn solid_new(&mut self, data: &MeshData, transform: Mat4) -> MeshId {
-        let mesh = self.ctx.create_mesh(data);
+    pub fn solid_new(&mut self, data: &MeshData, transform: Mat4) -> MeshId {
+        let mesh = self.mesh(data);
         self.solid(mesh, data, transform);
         mesh
     }
 
-    fn decor(&mut self, mesh: MeshId, transform: Mat4, emissive: f32, detail: usize) {
+    pub fn decor(&mut self, mesh: MeshId, transform: Mat4, emissive: f32, detail: usize) {
         self.props.push(Prop { mesh, transform, tint: Color::WHITE, emissive, detail });
     }
 
@@ -125,13 +145,13 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     world.add_mesh(&terrain, Mat4::IDENTITY, TAG_TERRAIN);
     let terrain_mesh = ctx.create_mesh(&terrain);
 
-    let mut b = Builder { ctx, world, props: Vec::new() };
+    let mut b = Builder { ctx: Some(ctx), world, props: Vec::new() };
     b.decor(terrain_mesh, Mat4::IDENTITY, 0.0, 0);
     let mut braziers = Vec::new();
 
     // --- Remparts de la cour (assez hauts pour le wall run, avec des brèches) ---
     let wall_data = models::castle_wall(9.0, 5.0, 1.2);
-    let wall_mesh = b.ctx.create_mesh(&wall_data);
+    let wall_mesh = b.mesh(&wall_data);
     for i in 0..12 {
         let a = i as f32 / 12.0 * TAU;
         let (x, z) = (a.cos() * ARENA_RADIUS, a.sin() * ARENA_RADIUS);
@@ -142,7 +162,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
 
     // --- Caisses cerclées de fer (x, z, étage, rotation) ---
     let crate_data = models::iron_crate(1.6);
-    let crate_mesh = b.ctx.create_mesh(&crate_data);
+    let crate_mesh = b.mesh(&crate_data);
     let crates = [
         (6.0, 5.0, 0, 0.2),
         (6.0, 5.0, 1, 0.6),
@@ -183,7 +203,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     };
     b.solid_new(&altar, Mat4::from_translation(vec3(px, g + 3.7, pz)));
     let leg = MeshData::cylinder(0.32, 4.0, 6, Color::hex(pal::IRON));
-    let leg_mesh = b.ctx.create_mesh(&leg);
+    let leg_mesh = b.mesh(&leg);
     for (dx, dz) in [(-3.4, -3.4), (3.4, -3.4), (-3.4, 3.4), (3.4, 3.4)] {
         b.solid(leg_mesh, &leg, Mat4::from_translation(vec3(px + dx, g - 0.5, pz + dz)));
     }
@@ -199,11 +219,11 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     // 1. Couloir de wall run (nord) : deux murs noirs gravés de runes rouges.
     let g = b.ground(0.0, -39.5);
     let lane_wall = MeshData::cuboid(vec3(26.0, 7.0, 1.0), Color::hex(pal::STONE_DARK));
-    let lane_mesh = b.ctx.create_mesh(&lane_wall);
+    let lane_mesh = b.mesh(&lane_wall);
     for z in [-36.0, -43.0] {
         b.solid(lane_mesh, &lane_wall, Mat4::from_translation(vec3(0.0, g + 3.5, z)));
     }
-    let rune_strip = b.ctx.create_mesh(&MeshData::cuboid(vec3(26.0, 0.18, 0.05), Color::hex(pal::RUNE)));
+    let rune_strip = b.mesh(&MeshData::cuboid(vec3(26.0, 0.18, 0.05), Color::hex(pal::RUNE)));
     for z in [-36.52, -42.48] {
         for y in [2.2, 4.6] {
             b.decor(rune_strip, Mat4::from_translation(vec3(0.0, g + y, z)), 0.95, 0);
@@ -213,7 +233,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     // 2. Cheminée (est) : deux monolithes d'obsidienne à grimper en wall jumps.
     let g = b.ground(37.5, 0.0);
     let monolith = MeshData::cuboid(vec3(1.0, 10.0, 5.0), Color::hex(pal::OBSIDIAN));
-    let monolith_mesh = b.ctx.create_mesh(&monolith);
+    let monolith_mesh = b.mesh(&monolith);
     for x in [35.4, 39.6] {
         b.solid(monolith_mesh, &monolith, Mat4::from_translation(vec3(x, g + 5.0, 0.0)));
     }
@@ -234,8 +254,8 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
 
     // 4. Tremplins : cercles de runes
     let pad_base = models::rune_pad_base();
-    let pad_mesh = b.ctx.create_mesh(&pad_base);
-    let pad_glow = b.ctx.create_mesh(&models::rune_pad_glow());
+    let pad_mesh = b.mesh(&pad_base);
+    let pad_glow = b.mesh(&models::rune_pad_glow());
     let mut pads = Vec::new();
     for (x, z, launch) in [
         (-12.0, 12.0, vec3(0.0, 17.0, 0.0)),
@@ -250,7 +270,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
 
     // --- Braseros dans la cour ---
     let brazier_data = models::brazier();
-    let brazier_mesh = b.ctx.create_mesh(&brazier_data);
+    let brazier_mesh = b.mesh(&brazier_data);
     let brazier_collider = MeshData::cylinder(0.5, 1.9, 6, Color::WHITE);
     for i in 0..8 {
         let a = (i as f32 + 0.5) / 8.0 * TAU;
@@ -274,7 +294,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     let trees: Vec<(MeshId, MeshData)> = (0..3)
         .map(|i| {
             let (full, trunk) = models::dead_tree(300 + i);
-            (b.ctx.create_mesh(&full), trunk)
+            (b.mesh(&full), trunk)
         })
         .collect();
     let mut placed = 0;
@@ -298,7 +318,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     let rocks: Vec<(MeshData, MeshId)> = (0..4)
         .map(|i| {
             let data = models::basalt_rock(40 + i);
-            let id = b.ctx.create_mesh(&data);
+            let id = b.mesh(&data);
             (data, id)
         })
         .collect();
@@ -318,7 +338,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     let spires: Vec<(MeshData, MeshId)> = (0..3)
         .map(|i| {
             let data = models::spire(60 + i);
-            let id = b.ctx.create_mesh(&data);
+            let id = b.mesh(&data);
             (data, id)
         })
         .collect();
@@ -334,7 +354,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     }
 
     // Épées colossales plantées dans les collines
-    let sword = b.ctx.create_mesh(&models::giant_sword());
+    let sword = b.mesh(&models::giant_sword());
     for (a, d, tilt) in [(0.4f32, 100.0f32, 0.18f32), (2.2, 92.0, -0.22), (3.6, 110.0, 0.12), (5.1, 96.0, -0.15)] {
         let (x, z) = (a.cos() * d, a.sin() * d);
         let rot = Quat::from_rotation_y(rng.range(0.0, TAU)) * Quat::from_rotation_z(tilt);
@@ -352,15 +372,15 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     let mut lava = Vec::new();
     for (x, z, r) in [(-55.0, -30.0, 4.0), (45.0, 30.0, 3.5), (-30.0, 60.0, 4.5), (20.0, 62.0, 3.0), (66.0, -15.0, 3.8)] {
         let y = b.ground(x, z);
-        let pool = b.ctx.create_mesh(&models::lava_pool(r));
-        let crust = b.ctx.create_mesh(&models::lava_crust(r));
+        let pool = b.mesh(&models::lava_pool(r));
+        let crust = b.mesh(&models::lava_crust(r));
         b.decor(crust, Mat4::from_translation(vec3(x, y - 0.05, z)), 0.0, 0);
         b.decor(pool, Mat4::from_translation(vec3(x, y - 0.02, z)), 1.0, 0);
         lava.push((vec3(x, y + 0.4, z), r));
     }
 
     // Pieux, os, herbe morte : détails (réglage « Détails du décor »)
-    let stake_meshes: Vec<MeshId> = (0..3).map(|i| b.ctx.create_mesh(&models::stakes(500 + i))).collect();
+    let stake_meshes: Vec<MeshId> = (0..3).map(|i| b.mesh(&models::stakes(500 + i))).collect();
     for i in 0..45 {
         let a = rng.range(0.0, TAU);
         let d = rng.range(32.0, 115.0);
@@ -368,7 +388,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
         let t = Mat4::from_rotation_translation(Quat::from_rotation_y(rng.range(0.0, TAU)), vec3(x, b.ground(x, z), z));
         b.decor(stake_meshes[i % 3], t, 0.0, 1);
     }
-    let bone = b.ctx.create_mesh(&models::bone_shard());
+    let bone = b.mesh(&models::bone_shard());
     for i in 0..500 {
         let a = rng.range(0.0, TAU);
         let d = rng.range(6.0, 110.0);
@@ -380,7 +400,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
         );
         b.decor(bone, t, 0.0, if i % 2 == 0 { 1 } else { 2 });
     }
-    let tufts: Vec<MeshId> = (0..3).map(|i| b.ctx.create_mesh(&models::dead_grass(900 + i))).collect();
+    let tufts: Vec<MeshId> = (0..3).map(|i| b.mesh(&models::dead_grass(900 + i))).collect();
     let mut count = 0;
     while count < 2500 {
         let a = rng.range(0.0, TAU);
@@ -417,7 +437,21 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     ];
     let target_spots = spots.iter().map(|&(x, z, h)| vec3(x, b.ground(x, z) + h, z)).collect();
     let spawn = vec3(0.0, b.ground(0.0, 20.0) + 0.1, 20.0);
-    let flame_mesh = b.ctx.create_mesh(&models::flame());
+    let flame_mesh = b.mesh(&models::flame());
 
-    Level { props: b.props, pads, pad_glow, braziers, flame_mesh, lava, spawn, target_spots }
+    Level {
+        props: b.props,
+        checkpoints: Vec::new(),
+        kill_y: -40.0,
+        spawn_yaw: 0.0,
+        hints: Vec::new(),
+        target_bob: 0.45,
+        pads,
+        pad_glow,
+        braziers,
+        flame_mesh,
+        lava,
+        spawn,
+        target_spots,
+    }
 }

@@ -424,3 +424,42 @@ pub fn gauntlet() -> MeshData {
     }
     b.build()
 }
+
+// =============================================================================
+// Reliquaire : niche ouverte d'un seul côté (+Z) qui abrite une cible
+// =============================================================================
+
+/// Position de la cible dans le repère du reliquaire.
+pub const SHRINE_TARGET: Vec3 = Vec3::new(0.0, 1.15, 0.1);
+
+/// Niche de pierre : sol, trois murs, toit à pointes. Ouverture vers +Z.
+/// Intérieur : x ∈ [-1, 1], y ∈ [0, 2.2], z ∈ [-1, 1.3].
+pub fn shrine() -> MeshData {
+    let stone = c(pal::STONE_DARK);
+    let trim = c(pal::STONE_LIGHT);
+    let mut b = MeshBuilder::new();
+    let slab = |b: &mut MeshBuilder, min: Vec3, max: Vec3, color: Color| {
+        b.append(&MeshData::cuboid(max - min, color), Mat4::from_translation((min + max) * 0.5));
+    };
+    slab(&mut b, vec3(-1.3, -0.3, -1.3), vec3(1.3, 0.0, 1.3), trim); // sol
+    slab(&mut b, vec3(-1.3, 0.0, -1.3), vec3(1.3, 2.2, -1.0), stone); // fond
+    slab(&mut b, vec3(-1.3, 0.0, -1.0), vec3(-1.0, 2.2, 1.3), stone); // côté gauche
+    slab(&mut b, vec3(1.0, 0.0, -1.0), vec3(1.3, 2.2, 1.3), stone); // côté droit
+    slab(&mut b, vec3(-1.4, 2.2, -1.4), vec3(1.4, 2.5, 1.4), trim); // toit
+    // Pointes sur le toit
+    for (x, z) in [(-1.1, -1.1), (1.1, -1.1), (-1.1, 1.1), (1.1, 1.1)] {
+        b.append(&MeshData::cone(0.16, 0.7, 4, c(pal::IRON)), Mat4::from_translation(vec3(x, 2.5, z)));
+    }
+    b.build()
+}
+
+/// Liseré de runes autour de l'ouverture (dessiné lumineux).
+pub fn shrine_runes() -> MeshData {
+    let mut b = MeshBuilder::new();
+    let rune = c(pal::RUNE);
+    for x in [-1.15f32, 1.15] {
+        b.append(&MeshData::cuboid(vec3(0.06, 2.0, 0.04), rune), Mat4::from_translation(vec3(x, 1.1, 1.32)));
+    }
+    b.append(&MeshData::cuboid(vec3(2.36, 0.06, 0.04), rune), Mat4::from_translation(vec3(0.0, 2.3, 1.32)));
+    b.build()
+}

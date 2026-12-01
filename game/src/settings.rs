@@ -24,10 +24,11 @@ pub enum Action {
     Dash,
     Flash,
     Fire,
+    Restart,
 }
 
 impl Action {
-    pub const ALL: [Action; 10] = [
+    pub const ALL: [Action; 11] = [
         Action::Forward,
         Action::Back,
         Action::Left,
@@ -38,6 +39,7 @@ impl Action {
         Action::Dash,
         Action::Flash,
         Action::Fire,
+        Action::Restart,
     ];
 
     pub fn label(self) -> &'static str {
@@ -52,6 +54,7 @@ impl Action {
             Action::Dash => "Dash",
             Action::Flash => "Flash",
             Action::Fire => "Tirer",
+            Action::Restart => "Recommencer le defi",
         }
     }
 
@@ -67,6 +70,7 @@ impl Action {
             Action::Dash => "dash",
             Action::Flash => "flash",
             Action::Fire => "fire",
+            Action::Restart => "restart",
         }
     }
 
@@ -83,6 +87,7 @@ impl Action {
             Action::Dash => Bind::Key(KeyCode::KeyE),
             Action::Flash => Bind::Key(KeyCode::KeyF),
             Action::Fire => Bind::Mouse(MouseButton::Left),
+            Action::Restart => Bind::Key(KeyCode::KeyR),
         }
     }
 
@@ -131,7 +136,9 @@ pub struct Settings {
     pub camera_tilt: bool,
     pub crosshair_size: f32,
     pub crosshair_color: usize,
-    pub binds: [Bind; 10],
+    /// Astuces affichées pendant le défi.
+    pub show_hints: bool,
+    pub binds: [Bind; 11],
 }
 
 impl Default for Settings {
@@ -154,6 +161,7 @@ impl Default for Settings {
             camera_tilt: true,
             crosshair_size: 1.0,
             crosshair_color: 0,
+            show_hints: true,
             binds: Action::ALL.map(Action::default_bind),
         }
     }
@@ -231,6 +239,7 @@ impl Settings {
                 "head_bob" => s.head_bob = b().unwrap_or(s.head_bob),
                 "dynamic_fov" => s.dynamic_fov = b().unwrap_or(s.dynamic_fov),
                 "camera_tilt" => s.camera_tilt = b().unwrap_or(s.camera_tilt),
+                "show_hints" => s.show_hints = b().unwrap_or(s.show_hints),
                 "crosshair_size" => s.crosshair_size = f().unwrap_or(s.crosshair_size).clamp(0.5, 3.0),
                 "crosshair_color" => s.crosshair_color = u().unwrap_or(0).min(CROSSHAIR_COLORS.len() - 1),
                 k if k.starts_with("bind.") => {
@@ -264,6 +273,7 @@ impl Settings {
         let _ = writeln!(out, "head_bob={}", self.head_bob);
         let _ = writeln!(out, "dynamic_fov={}", self.dynamic_fov);
         let _ = writeln!(out, "camera_tilt={}", self.camera_tilt);
+        let _ = writeln!(out, "show_hints={}", self.show_hints);
         let _ = writeln!(out, "crosshair_size={}", self.crosshair_size);
         let _ = writeln!(out, "crosshair_color={}", self.crosshair_color);
         for a in Action::ALL {

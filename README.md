@@ -70,6 +70,31 @@ Univers dark fantasy original : une cour de château en ruine sous un soleil noi
 - **Cibles** : yeux démoniaques qui suivent le joueur du regard.
 - Braises flottantes (selon « Détails du décor »), vignette rouge sombre, menus noir / os / sang.
 
+## Défi chronométré : « Le Calvaire »
+
+Parcours de ruines flottantes au-dessus d'une mer de lave (menu **Défi : Le Calvaire**).
+Le but : détruire les **8 cibles**, cachées dans des reliquaires visibles seulement depuis un
+endroit difficile d'accès (et l'arme a une portée limitée en défi). Chaque section exige une mécanique :
+
+| Section | Mécanique |
+|---|---|
+| Départ | escalade de la tour |
+| Les brèches | sauts, double saut, dash vers une plateforme latérale |
+| Le couloir | wall run + wall jumps au-dessus du vide |
+| La cheminée | wall jumps enchaînés sur 9 m |
+| La crypte | flash à travers un mur (aucune porte) |
+| Le tunnel | glissade sous un plafond bas ; une cible est **sous** une plateforme |
+| La flèche | tremplin, escalade, puis un pilier isolé (double saut + dash) |
+
+**Speedrun** : chrono au premier mouvement (compté à pas fixe, indépendant des FPS),
+temps intermédiaire à chaque cible comparé au record (vert / rouge, doré = meilleur segment),
+checkpoints (braseros) et compteur de morts, **R** pour recommencer instantanément,
+écran de fin avec classement, et écran **Records** : top 10 daté, détail du record,
+temps idéal (somme des meilleurs segments). Sauvegardé dans `records.cfg`.
+
+Le niveau est vérifié par des tests : des bots jouent chaque section avec la vraie physique
+(`cargo test -p fastfps`) — si une modification rend un passage impossible, un test échoue.
+
 ## Mécaniques de déplacement
 
 - **Glissade** : en courant vite, appuie sur Accroupi → boost de vitesse, accélère dans les descentes.

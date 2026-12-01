@@ -7,6 +7,7 @@ use crate::settings::{
     bind_label, is_bindable, is_bindable_button, Action, Bind, Settings, CROSSHAIR_COLORS,
     DETAIL_LEVELS, FPS_LIMITS, VIEW_DISTANCES,
 };
+use crate::speedrun::{format_date, format_time, Records, Results};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -14,6 +15,7 @@ pub enum Screen {
     Hidden,
     Main,
     Settings,
+    Records,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +39,16 @@ pub struct MenuResult {
     pub quit: bool,
     /// Un réglage a changé : il faut l'appliquer.
     pub changed: bool,
+    pub start_arena: bool,
+    pub start_challenge: bool,
+}
+
+/// Ce que le menu doit savoir de la partie.
+pub struct MenuInfo<'a> {
+    pub perf: PerfInfo,
+    pub records: &'a Records,
+    pub in_challenge: bool,
+    pub challenge_targets: usize,
 }
 
 pub struct Menu {
@@ -94,12 +106,75 @@ impl Menu {
                 settings.save();
                 self.screen = Screen::Main;
             }
+            Screen::Records => self.screen = Screen::Main,
             Screen::Main if self.started => result.resume = true,
             _ => {}
         }
     }
 
-    pub fn draw(&mut self, input: &Input, frame: &mut Frame, settings: &mut Settings, perf: &PerfInfo) -> MenuResult {
+    /// Écran de fin de course. Renvoie (recommencer, retour au menu).
+    pub fn draw_results(
+        &mut self,
+        input: &Input,
+        frame: &mut Frame,
+        results: &Results,
+        records: &Records,
+        restart_label: &str,
+    ) -> (bool, bool) {
+        let mut ui = Ui::new(&mut self.ui, input, frame);
+        ui.theme = theme();
+        let screen = ui.screen();
+        ui.rect(Rect::new(0.0, 0.0, screen.x, screen.y), Color::hex(0x0a0204).with_alpha(0.6));
+        let panel = Rect::centered(screen * 0.5, ui.px(620.0), ui.px(520.0));
+        ui.panel(panel);
+        let pad = ui.px(28.0);
+        let inner = Rect::new(panel.x + pad, panel.y + pad, panel.w - 2.0 * pad, panel.h - 2.0 * pad);
+
+        let mut y = inner.y;
+        let line = |y: f32, h: f32| Rect::new(inner.x, y, inner.w, h);
+        ui.label(line(y, ui.px(30.0)), "Parcours termine", ui.font(4.0), ui.theme.text, Align::Center);
+        y += ui.px(54.0);
+        let time_color = if results.is_record() { Color::hex(0xffc94a) } else { ui.theme.text };
+        ui.label(line(y, ui.px(50.0)), &format_time(results.time), ui.font(8.0), time_color, Align::Center);
+        y += ui.px(76.0);
+
+        let verdict = match results.rank {
+            Some(0) => "NOUVEAU RECORD !".to_string(),
+            Some(r) => format!("{}e meilleur temps", r + 1),
+            None => "Hors du top 10".to_string(),
+        };
+        let verdict_color = if results.is_record() { Color::hex(0xffc94a) } else { ui.theme.accent };
+        ui.label(line(y, ui.px(24.0)), &verdict, ui.font(3.0), verdict_color, Align::Center);
+        y += ui.px(40.0);
+
+        let mut info = format!("Morts : {}", results.deaths);
+        if let Some(prev) = results.previous_best {
+            let diff = results.time - prev;
+            let sign = if diff < 0.0 { "-" } else { "+" };
+            info.push_str(&format!("    Ancien record : {} ({sign}{:.2})", format_time(prev), diff.abs()));
+        }
+        ui.label(line(y, ui.px(20.0)), &info, ui.font(2.0), ui.theme.text_dim, Align::Center);
+        y += ui.px(36.0);
+
+        // Top 5
+        let size = ui.font(2.0);
+        for (i, run) in records.runs.iter().take(5).enumerate() {
+            let this = results.rank == Some(i);
+            let color = if this { ui.theme.accent } else { ui.theme.text };
+            let text = format!("{}.  {}   {} mort(s)   {}", i + 1, format_time(run.time), run.deaths, format_date(run.date));
+            ui.label(line(y, ui.px(22.0)), &text, size, color, Align::Center);
+            y += ui.px(24.0);
+        }
+
+        let bw = (inner.w - ui.px(16.0)) * 0.5;
+        let by = inner.y + inner.h - ui.px(46.0);
+        let restart = ui.button(Rect::new(inner.x, by, bw, ui.px(46.0)), &format!("Recommencer ({restart_label})"));
+        let menu = ui.button(Rect::new(inner.x + bw + ui.px(16.0), by, bw, ui.px(46.0)), "Menu principal");
+        (restart, menu)
+    }
+
+    pub fn draw(&mut self, input: &Input, frame: &mut Frame, settings: &mut Settings, info: &MenuInfo) -> MenuResult {
+        let perf = &info.perf;
         let mut result = MenuResult::default();
 
         // Assignation d'une touche en cours ?
@@ -129,17 +204,21 @@ impl Menu {
 
         match self.screen {
             Screen::Hidden => {}
-            Screen::Main => {
-                let (resume, settings_clicked, quit) = draw_main(&mut ui, self.started, input, settings);
-                if resume {
-                    result.resume = true;
-                }
-                if settings_clicked {
-                    self.screen = Screen::Settings;
-                }
-                if quit {
+            Screen::Main => match draw_main(&mut ui, self.started, info.in_challenge, input, settings) {
+                Some(MainChoice::Resume) => result.resume = true,
+                Some(MainChoice::Challenge) => result.start_challenge = true,
+                Some(MainChoice::Arena) => result.start_arena = true,
+                Some(MainChoice::Records) => self.screen = Screen::Records,
+                Some(MainChoice::Settings) => self.screen = Screen::Settings,
+                Some(MainChoice::Quit) => {
                     settings.save();
                     result.quit = true;
+                }
+                None => {}
+            },
+            Screen::Records => {
+                if draw_records(&mut ui, info.records, info.challenge_targets) {
+                    self.screen = Screen::Main;
                 }
             }
             Screen::Settings => {
@@ -161,29 +240,50 @@ impl Menu {
     }
 }
 
-fn draw_main(ui: &mut Ui, started: bool, input: &Input, settings: &Settings) -> (bool, bool, bool) {
+enum MainChoice {
+    Resume,
+    Challenge,
+    Arena,
+    Records,
+    Settings,
+    Quit,
+}
+
+fn draw_main(ui: &mut Ui, started: bool, in_challenge: bool, input: &Input, settings: &Settings) -> Option<MainChoice> {
     let x = ui.px(90.0);
-    let mut y = ui.px(150.0);
+    let mut y = ui.px(110.0);
     let title = ui.font(9.0);
     ui.frame.text_shadowed(x, y, title, ui.theme.accent, "FastFPS");
     y += Frame::text_height(title) + ui.px(14.0);
     let sub = ui.font(2.0);
     ui.frame.text_shadowed(x + ui.px(4.0), y, sub, ui.theme.text, "Sous l'eclipse");
-    y += ui.px(60.0);
+    y += ui.px(46.0);
 
-    let (w, h, gap) = (ui.px(300.0), ui.px(50.0), ui.px(12.0));
-    let resume = ui.button(Rect::new(x, y, w, h), if started { "Reprendre" } else { "Jouer" });
-    y += h + gap;
-    let open_settings = ui.button(Rect::new(x, y, w, h), "Parametres");
-    y += h + gap;
-    let quit = ui.button(Rect::new(x, y, w, h), "Quitter");
+    let (w, h, gap) = (ui.px(320.0), ui.px(44.0), ui.px(10.0));
+    let mut buttons: Vec<(MainChoice, &str)> = Vec::new();
+    if started {
+        buttons.push((MainChoice::Resume, "Reprendre"));
+    }
+    let challenge_label = if started && in_challenge { "Recommencer le defi" } else { "Defi : Le Calvaire" };
+    buttons.push((MainChoice::Challenge, challenge_label));
+    buttons.push((MainChoice::Arena, "Arene libre"));
+    buttons.push((MainChoice::Records, "Records"));
+    buttons.push((MainChoice::Settings, "Parametres"));
+    buttons.push((MainChoice::Quit, "Quitter"));
+    let mut choice = None;
+    for (c, label) in buttons {
+        if ui.button(Rect::new(x, y, w, h), label) {
+            choice = Some(c);
+        }
+        y += h + gap;
+    }
 
     // Rappel des commandes.
     let l = |a: Action| bind_label(input, settings.bind(a));
     let help = format!(
         "{}{}{}{} : bouger    {} : sauter (x2 en l'air, wall jump)\n\
          {} : sprint    {} : glissade (en courant)\n\
-         {} : dash    {} : flash    {} : tirer\n\
+         {} : dash    {} : flash    {} : tirer    {} : recommencer le defi\n\
          Cours le long d'un mur pour faire un wall run.\n\
          Saute contre un rebord en avancant pour l'escalader.",
         l(Action::Forward),
@@ -196,16 +296,69 @@ fn draw_main(ui: &mut Ui, started: bool, input: &Input, settings: &Settings) -> 
         l(Action::Dash),
         l(Action::Flash),
         l(Action::Fire),
+        l(Action::Restart),
     );
     let size = ui.font(2.0);
     let lines = help.lines().count() as f32;
-    let hy = ui.screen().y - ui.px(50.0) - lines * 9.0 * size;
     let pad = ui.px(14.0);
     let box_w = Frame::text_width(&help, size) + 2.0 * pad;
     let box_h = lines * 9.0 * size + 2.0 * pad - 2.0 * size;
-    ui.panel(Rect::new(x - pad, hy - pad, box_w, box_h));
-    ui.text(x, hy, size, ui.theme.text, &help);
-    (resume, open_settings, quit)
+    // En bas à droite, pour ne pas chevaucher les boutons.
+    let hx = (ui.screen().x - box_w - ui.px(40.0)).max(x + w + ui.px(30.0));
+    let hy = ui.screen().y - box_h - ui.px(40.0);
+    ui.panel(Rect::new(hx, hy, box_w, box_h));
+    ui.text(hx + pad, hy + pad, size, ui.theme.text, &help);
+    choice
+}
+
+/// Écran des records. Renvoie `true` pour revenir au menu.
+fn draw_records(ui: &mut Ui, records: &Records, targets: usize) -> bool {
+    let screen = ui.screen();
+    let panel = Rect::centered(screen * 0.5, ui.px(900.0).min(screen.x - 20.0), ui.px(620.0).min(screen.y - 20.0));
+    ui.panel(panel);
+    let pad = ui.px(24.0);
+    let title = ui.font(4.0);
+    ui.text(panel.x + pad, panel.y + pad, title, ui.theme.text, "Records - Le Calvaire");
+    let size = ui.font(2.0);
+    let line_h = ui.px(24.0);
+    let top = panel.y + pad + Frame::text_height(title) + ui.px(26.0);
+    let col_w = (panel.w - 3.0 * pad) * 0.5;
+
+    // Colonne gauche : top 10
+    let lx = panel.x + pad;
+    ui.text(lx, top, size, ui.theme.accent, "Meilleurs temps");
+    if records.runs.is_empty() {
+        ui.text(lx, top + line_h * 1.5, size, ui.theme.text_dim, "Aucune course terminee.");
+    }
+    for (i, run) in records.runs.iter().enumerate() {
+        let y = top + line_h * (i as f32 + 1.5);
+        let color = if i == 0 { Color::hex(0xffc94a) } else { ui.theme.text };
+        ui.text(lx, y, size, color, &format!("{:>2}. {}", i + 1, format_time(run.time)));
+        let extra = format!("{} mort(s)  {}", run.deaths, format_date(run.date));
+        ui.label(Rect::new(lx, y, col_w, Frame::text_height(size)), &extra, size, ui.theme.text_dim, Align::Right);
+    }
+
+    // Colonne droite : splits du record et meilleurs segments
+    let rx = panel.x + 2.0 * pad + col_w;
+    ui.text(rx, top, size, ui.theme.accent, "Record : temps par cible");
+    if records.pb_splits.is_empty() {
+        ui.text(rx, top + line_h * 1.5, size, ui.theme.text_dim, "Termine le defi !");
+    }
+    for (i, split) in records.pb_splits.iter().enumerate() {
+        let y = top + line_h * (i as f32 + 1.5);
+        ui.text(rx, y, size, ui.theme.text, &format!("Cible {}", i + 1));
+        let gold = records.gold.get(i).map_or(String::new(), |g| format!("min {:.2}", g));
+        ui.text(rx + ui.px(110.0), y, size, ui.theme.text, &format_time(*split));
+        ui.label(Rect::new(rx, y, col_w, Frame::text_height(size)), &gold, size, ui.theme.text_dim, Align::Right);
+    }
+    if let Some(sob) = records.sum_of_best(targets) {
+        let y = top + line_h * (records.pb_splits.len() as f32 + 2.5);
+        ui.text(rx, y, size, Color::hex(0xffc94a), &format!("Temps ideal (meilleurs segments) : {}", format_time(sob)));
+    }
+
+    let bw = ui.px(220.0);
+    let fh = ui.px(46.0);
+    ui.button(Rect::new(panel.x + panel.w - pad - bw, panel.y + panel.h - pad - fh, bw, fh), "Retour")
 }
 
 /// Découpe une ligne de réglage en (libellé, widget).
@@ -292,8 +445,10 @@ fn draw_settings(
             label!(Rect::new(l.x, l.y, l.w, row_h * 2.0), "Apercu");
         }
         Tab::Keys => {
+            // 11 actions : lignes un peu plus serrées
+            let (kh, kg) = (row_h * 0.88, gap * 0.5);
             for (i, a) in Action::ALL.iter().enumerate() {
-                let (l, r) = row(i);
+                let (l, r) = self::row(content, i, kh, kg, widget_w);
                 label!(l, a.label());
                 let text = if *capturing == Some(*a) {
                     "Appuie sur une touche...".to_string()
@@ -346,6 +501,9 @@ fn draw_settings(
             let (l, r) = row(8);
             label!(l, "Inclinaison en wall run");
             changed |= ui.toggle(r, &mut s.camera_tilt);
+            let (l, r) = row(9);
+            label!(l, "Astuces pendant le defi");
+            changed |= ui.toggle(r, &mut s.show_hints);
         }
         Tab::Performance => {
             let (l, r) = row(0);
@@ -412,6 +570,7 @@ fn draw_settings(
                 s.head_bob = d.head_bob;
                 s.dynamic_fov = d.dynamic_fov;
                 s.camera_tilt = d.camera_tilt;
+                s.show_hints = d.show_hints;
             }
             Tab::Performance => {
                 s.vsync = d.vsync;

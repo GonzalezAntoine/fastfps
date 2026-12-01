@@ -17,6 +17,11 @@ use crate::physics::Aabb;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MeshId(pub(crate) u32);
 
+impl MeshId {
+    /// Mesh inexistant : ignoré au rendu (utile pour construire un niveau sans GPU, en test).
+    pub const NONE: MeshId = MeshId(u32::MAX);
+}
+
 /// Éclairage et atmosphère de la scène.
 #[derive(Clone, Copy, Debug)]
 pub struct Environment {

@@ -29,7 +29,8 @@ jobs:
           path: dist/*.zip
 
   macos:
-    runs-on: macos-14
+    # « latest » suit l'image macOS supportée par GitHub (les anciennes sont retirées).
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

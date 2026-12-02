@@ -8,6 +8,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod challenge;
+mod custom;
+mod editor;
 mod level;
 mod menu;
 mod models;
@@ -18,6 +20,8 @@ use std::f32::consts::TAU;
 
 use fastfps_engine::noise::Rng;
 use fastfps_engine::prelude::*;
+use custom::{Kit, MapData};
+use editor::{Editor, EditorAction, EyeMeshes};
 use level::Level;
 use menu::{Menu, MenuInfo, PerfInfo, Screen};
 use models::MUZZLE;
@@ -109,12 +113,21 @@ fn eclipse_environment() -> Environment {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
     /// Arène libre : cibles qui réapparaissent, score.
     Arena,
     /// Défi chronométré « Le Calvaire ».
     Challenge,
+    /// Carte créée dans l'éditeur (nom de fichier), mêmes règles que le défi.
+    Custom(String),
+}
+
+impl Mode {
+    /// Mode chronométré (défi ou carte perso).
+    fn timed(&self) -> bool {
+        !matches!(self, Mode::Arena)
+    }
 }
 
 /// Un niveau chargé, avec son monde de collision et ses cibles.
@@ -142,9 +155,16 @@ fn make_targets(level: &Level) -> Vec<Target> {
 }
 
 struct FpsGame {
-    // Niveau actif (l'autre est rangé dans `stash`)
+    // Niveau actif (les autres sont rangés dans `stash`)
     mode: Mode,
-    stash: Stage,
+    stash: Vec<(Mode, Stage)>,
+    // Cartes perso et éditeur
+    kit: Kit,
+    editor: Option<Editor>,
+    /// On teste la carte de l'éditeur (Échap y revient, pas de record).
+    testing: bool,
+    custom_map: Option<MapData>,
+    challenge_records: Records,
     world: CollisionWorld,
     level: Level,
     meshes: Meshes,
@@ -200,22 +220,139 @@ fn apply_settings(ctx: &mut Context, s: &mut Settings) {
 
 impl FpsGame {
     fn flash_cooldown_max(&self) -> f32 {
-        if self.mode == Mode::Challenge { FLASH_COOLDOWN_CHALLENGE } else { FLASH_COOLDOWN }
+        if self.mode.timed() { FLASH_COOLDOWN_CHALLENGE } else { FLASH_COOLDOWN }
     }
 
-    /// Lance (ou relance) un mode depuis le début.
-    fn start(&mut self, mode: Mode) {
-        // Une course abandonnée compte quand même pour les meilleurs segments.
-        if self.mode == Mode::Challenge && !self.run.finished && !self.run.splits.is_empty() {
+    fn editing(&self) -> bool {
+        self.editor.is_some() && !self.testing
+    }
+
+    /// Une course abandonnée compte quand même pour les meilleurs segments.
+    fn leave_run(&mut self) {
+        if self.mode.timed() && !self.testing && !self.run.finished && !self.run.splits.is_empty() {
             self.records.update_gold(&self.run.splits);
             self.records.save();
         }
-        if mode != self.mode {
-            std::mem::swap(&mut self.world, &mut self.stash.world);
-            std::mem::swap(&mut self.level, &mut self.stash.level);
-            std::mem::swap(&mut self.targets, &mut self.stash.targets);
-            self.mode = mode;
+    }
+
+    /// Rend `stage` actif ; l'ancien niveau est rangé (sauf une carte perso, reconstruite à la demande).
+    fn activate(&mut self, mode: Mode, mut stage: Stage) {
+        std::mem::swap(&mut self.world, &mut stage.world);
+        std::mem::swap(&mut self.level, &mut stage.level);
+        std::mem::swap(&mut self.targets, &mut stage.targets);
+        let old = std::mem::replace(&mut self.mode, mode);
+        if !matches!(old, Mode::Custom(_)) {
+            self.stash.push((old, stage));
         }
+    }
+
+    /// Lance (ou relance) l'arène ou le défi depuis le début.
+    fn start(&mut self, mode: Mode) {
+        self.leave_run();
+        self.testing = false;
+        if mode != self.mode {
+            if let Some(i) = self.stash.iter().position(|(m, _)| *m == mode) {
+                let (_, stage) = self.stash.remove(i);
+                self.activate(mode, stage);
+            }
+        }
+        self.reset();
+    }
+
+    /// Lance une carte perso (`testing` : depuis l'éditeur).
+    fn start_custom(&mut self, map: MapData, testing: bool) {
+        self.leave_run();
+        let mut world = CollisionWorld::new();
+        let level = custom::build(&map, &self.kit, &mut world);
+        let targets = make_targets(&level);
+        self.activate(Mode::Custom(map.file_name()), Stage { world, level, targets });
+        self.custom_map = Some(map);
+        self.testing = testing;
+        self.reset();
+    }
+
+    /// Ouvre l'éditeur sur une carte (`None` = nouvelle carte).
+    fn open_editor(&mut self, file: Option<String>) {
+        let map = match file.and_then(|f| MapData::load(&f)) {
+            Some(map) => map,
+            None => {
+                let map = MapData::new(&custom::new_name());
+                let _ = map.save(); // apparaît tout de suite dans « Mes cartes »
+                map
+            }
+        };
+        self.editor = Some(Editor::new(map, &self.kit));
+        self.testing = false;
+        self.results = None;
+        self.menu.screen = Screen::Hidden;
+    }
+
+    fn handle_editor_action(&mut self, ctx: &mut Context, action: EditorAction) {
+        match action {
+            EditorAction::None => {}
+            EditorAction::Test => {
+                if let Some(editor) = &mut self.editor {
+                    editor.save();
+                    let map = editor.map.clone();
+                    self.start_custom(map, true);
+                    ctx.set_cursor_grab(true);
+                }
+            }
+            EditorAction::Quit => {
+                if let Some(mut editor) = self.editor.take() {
+                    editor.save();
+                }
+                self.testing = false;
+                if matches!(self.mode, Mode::Custom(_)) {
+                    self.start(Mode::Arena); // on ne laisse pas un test en cours derrière le menu
+                }
+                self.menu.open();
+                self.menu.open_maps();
+                ctx.set_cursor_grab(false);
+            }
+        }
+    }
+
+    /// Fin d'un test : retour à l'éditeur, caméra à l'endroit où l'on jouait.
+    fn back_to_editor(&mut self, ctx: &mut Context) {
+        self.testing = false;
+        self.results = None;
+        if let Some(editor) = &mut self.editor {
+            editor.camera.position = self.camera.position;
+            editor.camera.yaw = self.camera.yaw;
+            editor.camera.pitch = self.camera.pitch;
+            editor.camera.roll = 0.0;
+        }
+        ctx.set_cursor_grab(true);
+    }
+
+    /// Ferme l'écran de fin de course.
+    fn close_results(&mut self) {
+        self.results = None;
+        if !self.testing {
+            self.menu.open();
+        }
+    }
+
+    /// Recommence le mode en cours.
+    fn restart(&mut self) {
+        match self.mode.clone() {
+            Mode::Custom(_) => {
+                if let Some(map) = self.custom_map.clone() {
+                    self.start_custom(map, self.testing);
+                }
+            }
+            mode => self.start(mode),
+        }
+    }
+
+    /// Remet le niveau actif à zéro (cibles, joueur, chrono).
+    fn reset(&mut self) {
+        self.records = match &self.mode {
+            Mode::Challenge => Records::load(),
+            Mode::Custom(file) => Records::load_map(file),
+            Mode::Arena => Records::default(),
+        };
         for i in 0..self.targets.len() {
             if let Some(id) = self.targets[i].collider.take() {
                 self.world.remove(id);
@@ -256,8 +393,17 @@ impl FpsGame {
             self.run.finished = true;
             self.run.running = false;
             let previous_best = self.records.best();
-            let rank = self.records.submit(t, self.run.deaths, &self.run.splits);
-            self.records.save();
+            // Un test depuis l'éditeur ne compte pas dans les records.
+            let rank = if self.testing {
+                None
+            } else {
+                let rank = self.records.submit(t, self.run.deaths, &self.run.splits);
+                self.records.save();
+                if self.mode.timed() {
+                    self.challenge_records = Records::load();
+                }
+                rank
+            };
             self.results = Some(Results { time: t, deaths: self.run.deaths, rank, previous_best });
         }
     }
@@ -340,7 +486,7 @@ impl FpsGame {
         let muzzle = self.view_model_matrix().transform_point3(MUZZLE);
         self.recoil = (self.recoil + 0.2).min(1.6);
 
-        let challenge = self.mode == Mode::Challenge;
+        let challenge = self.mode.timed();
         let range = if challenge { CHALLENGE_RANGE } else { 400.0 };
         let end = match self.world.raycast(&ray, range) {
             Some(hit) if hit.user & TAG_TARGET != 0 => {
@@ -595,6 +741,9 @@ impl FpsGame {
 impl Game for FpsGame {
     fn init(ctx: &mut Context) -> Self {
         let mut settings = Settings::load();
+        if std::env::var_os("FASTFPS_SCREENSHOT").is_some() {
+            settings.fullscreen = false; // captures de test en fenêtre (non sauvegardé)
+        }
         apply_settings(ctx, &mut settings);
 
         let mut world = CollisionWorld::new();
@@ -640,10 +789,16 @@ impl Game for FpsGame {
             }
         }
 
+        let kit = Kit::new(Some(ctx));
         let mut game = Self {
             mode: Mode::Arena,
-            stash,
-            records: Records::load(),
+            stash: vec![(Mode::Challenge, stash)],
+            kit,
+            editor: None,
+            testing: false,
+            custom_map: None,
+            challenge_records: Records::load(),
+            records: Records::default(),
             run: Run::default(),
             results: None,
             death_flash: 0.0,
@@ -696,6 +851,27 @@ impl Game for FpsGame {
             game.start(Mode::Challenge);
             game.results = Some(Results { time: 83.42, deaths: 2, rank: Some(0), previous_best: Some(91.1) });
         }
+        if view == "maps" {
+            game.menu.open_maps();
+        }
+        if let Some(rest) = view.strip_prefix("editor") {
+            // editor            → nouvelle carte
+            // editor:demo       → carte de démonstration construite par code
+            // editor:demo:panel → idem, panneau d'outils ouvert
+            // test:demo         → la carte de démonstration en jeu
+            let mut map = MapData::new("Demo");
+            if rest.starts_with(":demo") {
+                map = custom::demo_map();
+            }
+            let mut editor = Editor::new(map, &game.kit);
+            editor.panel = rest.ends_with(":panel");
+            editor.capture_mode = true;
+            game.editor = Some(editor);
+            game.menu.screen = Screen::Hidden;
+        }
+        if view == "test:demo" {
+            game.start_custom(custom::demo_map(), false);
+        }
         if let Some(spec) = view.strip_prefix("game@").or_else(|| view.strip_prefix("challenge@")) {
             let n: Vec<f32> = spec.split(',').filter_map(|v| v.parse().ok()).collect();
             if n.len() >= 3 {
@@ -739,19 +915,29 @@ impl Game for FpsGame {
             p.shown += dt;
         }
 
+        // Éditeur de cartes
+        if self.editing() {
+            let action = match &mut self.editor {
+                Some(editor) => editor.update(ctx, &self.settings, &self.kit),
+                None => EditorAction::None,
+            };
+            self.handle_editor_action(ctx, action);
+            ctx.set_status("Editeur");
+            return;
+        }
+
         // Écran de fin de course : la partie est figée.
         if self.results.is_some() {
             if ctx.cursor_grabbed() {
                 ctx.set_cursor_grab(false);
             }
             if self.settings.pressed(ctx.input(), Action::Restart) {
-                self.start(Mode::Challenge);
+                self.restart();
                 ctx.set_cursor_grab(true);
             } else if ctx.input().key_pressed(KeyCode::Escape) {
-                self.results = None;
-                self.menu.open();
+                self.close_results();
             }
-            ctx.set_status("Defi termine");
+            ctx.set_status("Course terminee");
             return;
         }
 
@@ -763,21 +949,25 @@ impl Game for FpsGame {
             return; // le menu est géré dans render() (il a besoin de la Frame)
         }
 
-        // Souris libérée (Échap, perte de focus) → pause.
+        // Souris libérée (Échap, perte de focus) → pause, ou retour à l'éditeur pendant un test.
         if ctx.input().key_pressed(KeyCode::Escape) || (!ctx.cursor_grabbed() && self.auto_screenshot.is_none()) {
-            ctx.set_cursor_grab(false);
-            self.menu.open();
+            if self.testing {
+                self.back_to_editor(ctx);
+            } else {
+                ctx.set_cursor_grab(false);
+                self.menu.open();
+            }
             return;
         }
 
-        // Recommencer le défi instantanément
-        if self.mode == Mode::Challenge && self.settings.pressed(ctx.input(), Action::Restart) {
-            self.start(Mode::Challenge);
+        // Recommencer instantanément
+        if self.mode.timed() && self.settings.pressed(ctx.input(), Action::Restart) {
+            self.restart();
             return;
         }
 
         let input = ctx.input();
-        if self.mode == Mode::Challenge && !self.run.finished {
+        if self.mode.timed() && !self.run.finished {
             let any = [Action::Dash, Action::Flash, Action::Fire, Action::Jump]
                 .iter()
                 .any(|a| self.settings.pressed(input, *a));
@@ -830,17 +1020,16 @@ impl Game for FpsGame {
         }
         self.tracers.retain(|t| t.life > 0.0);
 
-        match self.mode {
-            Mode::Arena => {
-                let accuracy = if self.shots > 0 { self.hits * 100 / self.shots } else { 0 };
-                ctx.set_status(format!("Score {} | Precision {}%", self.score, accuracy));
-            }
-            Mode::Challenge => ctx.set_status(format!("Defi {}", format_time(self.run.time))),
+        if self.mode.timed() {
+            ctx.set_status(format_time(self.run.time));
+        } else {
+            let accuracy = if self.shots > 0 { self.hits * 100 / self.shots } else { 0 };
+            ctx.set_status(format!("Score {} | Precision {}%", self.score, accuracy));
         }
     }
 
     fn fixed_update(&mut self, ctx: &mut Context) {
-        if self.menu.is_open() || self.results.is_some() {
+        if self.menu.is_open() || self.results.is_some() || self.editing() {
             return; // jeu en pause
         }
         let dt = ctx.time().fixed_delta();
@@ -850,7 +1039,7 @@ impl Game for FpsGame {
 
         // Chrono du défi : démarre au premier mouvement, compté à pas fixe (donc
         // indépendant des FPS et figé pendant la pause).
-        if self.mode == Mode::Challenge && !self.run.finished {
+        if self.mode.timed() && !self.run.finished {
             if wish != Vec3::ZERO || self.jump_buffer > 0.0 {
                 self.run.running = true;
             }
@@ -892,25 +1081,29 @@ impl Game for FpsGame {
             }
         }
 
-        // Checkpoints (on ne peut qu'avancer)
+        // Checkpoints : le dernier touché devient le point de réapparition
         let feet = self.player.position;
         for (i, (cp, _)) in self.level.checkpoints.iter().enumerate() {
             let close = Vec3::new(feet.x - cp.x, 0.0, feet.z - cp.z).length() < 3.0 && (feet.y - cp.y).abs() < 2.5;
-            if close && i > self.run.checkpoint {
+            if close && i != self.run.checkpoint {
                 self.run.checkpoint = i;
                 self.screen_flash = self.screen_flash.max(0.06);
             }
         }
 
-        // Chute dans le vide / la lave
-        if self.player.position.y < self.level.kill_y {
-            let respawn = match self.mode {
-                Mode::Challenge => self.level.checkpoints.get(self.run.checkpoint).map_or(self.level.spawn, |c| c.0),
-                Mode::Arena => self.level.spawn,
+        // Chute dans le vide ou contact avec la lave
+        let r = self.player.radius;
+        let body = Aabb::new(feet - vec3(r, 0.0, r), feet + vec3(r, self.player.current_height(), r));
+        let in_lava = self.level.kill_boxes.iter().any(|b| b.intersects(&body));
+        if self.player.position.y < self.level.kill_y || in_lava {
+            let respawn = if self.mode.timed() {
+                self.level.checkpoints.get(self.run.checkpoint).map_or(self.level.spawn, |c| c.0)
+            } else {
+                self.level.spawn
             };
             self.player.teleport(respawn);
             self.dash_charges = DASH_CHARGES;
-            if self.mode == Mode::Challenge {
+            if self.mode.timed() {
                 self.run.deaths += 1;
                 self.death_flash = 0.35;
             }
@@ -967,6 +1160,25 @@ impl Game for FpsGame {
         frame.camera = self.camera;
         let t = ctx.time().elapsed();
 
+        // --- Éditeur ---
+        if self.editing() {
+            let mut action = EditorAction::None;
+            if let Some(editor) = &mut self.editor {
+                editor.camera.fov_y = 2.0 * ((s.fov.to_radians() * 0.5).tan() / aspect).atan();
+                editor.camera.far = far;
+                let eyes = EyeMeshes { body: self.meshes.eye_body, iris: self.meshes.eye_iris };
+                editor.render(frame, &self.kit, &eyes, t);
+                frame.vignette(0.45, Color::hex(0x0e0204));
+                if editor.panel {
+                    action = editor.draw_panel(ctx.input(), frame, &self.kit);
+                } else {
+                    editor.draw_hud(frame);
+                }
+            }
+            self.handle_editor_action(ctx, action);
+            return;
+        }
+
         // --- Monde ---
         for p in self.level.props.iter().filter(|p| p.detail <= s.detail) {
             frame.draw_emissive(p.mesh, p.transform, p.tint, p.emissive);
@@ -982,7 +1194,7 @@ impl Game for FpsGame {
         }
         // Checkpoints du défi : le brasero s'allume quand on l'atteint
         for (i, &(_, pos)) in self.level.checkpoints.iter().enumerate() {
-            if self.mode == Mode::Challenge && i <= self.run.checkpoint {
+            if self.mode.timed() && i <= self.run.checkpoint {
                 let k = i as f32 * 2.3;
                 let f = 0.85 + 0.15 * (t * 13.0 + k).sin() * (t * 7.3 + k * 2.0).sin();
                 let m = Mat4::from_scale_rotation_translation(vec3(1.0, f * 1.2, 1.0), Quat::from_rotation_y(t * 2.0 + k), pos);
@@ -1082,18 +1294,32 @@ impl Game for FpsGame {
             let restart_key = bind_label(ctx.input(), self.settings.bind(Action::Restart));
             let (restart, to_menu) = self.menu.draw_results(ctx.input(), frame, &results, &self.records, &restart_key);
             if restart {
-                self.start(Mode::Challenge);
+                self.restart();
                 ctx.set_cursor_grab(true);
             } else if to_menu {
-                self.results = None;
-                self.menu.open();
+                self.close_results();
+                if self.testing {
+                    self.back_to_editor(ctx);
+                }
             }
             return;
         }
         if !self.menu.is_open() {
             self.draw_hud(ctx, frame);
+            if self.testing {
+                let screen = frame.screen_size();
+                let k = (screen.y / 720.0).max(0.75);
+                let font = (2.0 * k).round().max(1.0);
+                let msg = "TEST - Echap : retour a l'editeur";
+                frame.text_shadowed(14.0 * k, 30.0 * k, font, Color::hex(0x5dff7a), msg);
+            }
             return;
         }
+        let challenge_targets = if self.mode == Mode::Challenge {
+            self.targets.len()
+        } else {
+            self.stash.iter().find(|(m, _)| *m == Mode::Challenge).map_or(8, |(_, s)| s.targets.len())
+        };
         let info = MenuInfo {
             perf: PerfInfo {
                 fps: ctx.time().fps(),
@@ -1101,12 +1327,9 @@ impl Game for FpsGame {
                 stats: ctx.render_stats(),
                 msaa_options: ctx.supported_msaa(),
             },
-            records: &self.records,
+            records: &self.challenge_records,
             in_challenge: self.mode == Mode::Challenge,
-            challenge_targets: match self.mode {
-                Mode::Challenge => self.targets.len(),
-                Mode::Arena => self.stash.targets.len(),
-            },
+            challenge_targets,
         };
         let result = self.menu.draw(ctx.input(), frame, &mut self.settings, &info);
         if result.changed {
@@ -1121,6 +1344,16 @@ impl Game for FpsGame {
             self.start(if result.start_challenge { Mode::Challenge } else { Mode::Arena });
             ctx.set_cursor_grab(true);
         }
+        if let Some(file) = result.play_map {
+            if let Some(map) = MapData::load(&file) {
+                self.start_custom(map, false);
+                ctx.set_cursor_grab(true);
+            }
+        }
+        if let Some(file) = result.edit_map {
+            self.open_editor(file);
+            ctx.set_cursor_grab(true);
+        }
         if result.quit {
             ctx.quit();
         }
@@ -1130,9 +1363,12 @@ impl Game for FpsGame {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,wgpu_hal=error,fastfps_engine=info"))
         .init();
+    // Les tests de capture restent en fenêtre ; sinon on respecte le réglage (plein écran par défaut).
+    let fullscreen = std::env::var_os("FASTFPS_SCREENSHOT").is_none() && Settings::load().fullscreen;
     let config = EngineConfig {
         title: "FastFPS".into(),
         screenshot_dir: Some(data_dir().join("captures")),
+        fullscreen,
         ..Default::default()
     };
     if let Err(e) = fastfps_engine::app::run::<FpsGame>(config) {

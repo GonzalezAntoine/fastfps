@@ -46,6 +46,8 @@ pub struct Level {
     pub hints: Vec<(Vec3, f32, &'static str)>,
     /// Amplitude du flottement des cibles.
     pub target_bob: f32,
+    /// Zones mortelles (lave).
+    pub kill_boxes: Vec<Aabb>,
     pub pads: Vec<JumpPad>,
     pub pad_glow: MeshId,
     /// Position des flammes des braseros.
@@ -446,6 +448,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
         spawn_yaw: 0.0,
         hints: Vec::new(),
         target_bob: 0.45,
+        kill_boxes: Vec::new(),
         pads,
         pad_glow,
         braziers,

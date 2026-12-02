@@ -225,6 +225,7 @@ pub fn build(ctx: Option<&mut Context>, world: &mut CollisionWorld) -> Level {
         spawn_yaw: 0.0,
         hints,
         target_bob: 0.12,
+        kill_boxes: Vec::new(),
         pads,
         pad_glow,
         braziers: Vec::new(),

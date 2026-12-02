@@ -95,6 +95,31 @@ temps idéal (somme des meilleurs segments). Sauvegardé dans `records.cfg`.
 Le niveau est vérifié par des tests : des bots jouent chaque section avec la vraie physique
 (`cargo test -p fastfps`) — si une modification rend un passage impossible, un test échoue.
 
+## Éditeur de cartes
+
+Menu **Mes cartes (éditeur)** : créer, éditer, jouer ou supprimer ses cartes. Les cartes
+suivent les règles du défi (détruire toutes les cibles, chrono, splits, records propres à chaque carte).
+
+| Action | Touche |
+|---|---|
+| Voler | touches de déplacement, Saut = monter, Accroupi = descendre, Sprint = vite |
+| Poser l'objet (aperçu vert) | Clic gauche |
+| Supprimer l'objet visé (rouge) | Clic droit |
+| Copier l'objet visé | Clic molette |
+| Changer d'objet | Molette |
+| Tourner | R |
+| Annuler | Retour arrière |
+| Tester la carte (Échap pour revenir) | F5 |
+| Panneau d'outils (taille, matériau, grille, sauvegarde) | Tab ou Échap |
+
+Objets : bloc / mur (taille libre), rampe, pilier, **lave** (mortelle), cible, reliquaire,
+tremplin, checkpoint, point de départ. Les objets se posent contre la surface visée et
+s'alignent sur la grille (0,25 à 2 m). Les cartes sont des fichiers texte dans
+`%APPDATA%\FastFPS\maps` (Windows) ou `~/Library/Application Support/FastFPS/maps` (macOS) :
+on peut les partager en copiant le fichier `.map`.
+
+Le jeu s'ouvre en plein écran (sans bordure) ; F11 ou Paramètres > Graphismes pour le mode fenêtré.
+
 ## Mécaniques de déplacement
 
 - **Glissade** : en courant vite, appuie sur Accroupi → boost de vitesse, accélère dans les descentes.

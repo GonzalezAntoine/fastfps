@@ -114,6 +114,9 @@ pub const VIEW_DISTANCES: [(&str, f32, f32); 4] = [
 
 pub const DETAIL_LEVELS: [&str; 3] = ["Bas", "Moyen", "Haut"];
 
+/// Version du fichier de réglages (pour migrer les anciens).
+const SETTINGS_VERSION: usize = 2;
+
 /// 0 = illimité.
 pub const FPS_LIMITS: [u32; 8] = [0, 30, 60, 120, 144, 165, 240, 360];
 
@@ -150,7 +153,7 @@ impl Default for Settings {
             msaa: 4,
             vsync: true,
             fps_limit: 0,
-            fullscreen: false,
+            fullscreen: true,
             view_distance: 2,
             detail: 2,
             show_fps: true,
@@ -214,6 +217,7 @@ impl Settings {
 
     pub fn load() -> Self {
         let mut s = Settings::default();
+        let mut version = 1;
         // Ancien emplacement (dossier courant) repris si le nouveau n'existe pas encore.
         let text = std::fs::read_to_string(Self::path()).or_else(|_| std::fs::read_to_string("settings.cfg"));
         let Ok(text) = text else { return s };
@@ -231,6 +235,7 @@ impl Settings {
                 "vsync" => s.vsync = b().unwrap_or(s.vsync),
                 "fps_limit" => s.fps_limit = u().map_or(s.fps_limit, |v| v as u32),
                 "fullscreen" => s.fullscreen = b().unwrap_or(s.fullscreen),
+                "version" => version = u().unwrap_or(1),
                 "view_distance" => s.view_distance = u().unwrap_or(s.view_distance).min(VIEW_DISTANCES.len() - 1),
                 "detail" => s.detail = u().unwrap_or(s.detail).min(DETAIL_LEVELS.len() - 1),
                 "show_fps" => s.show_fps = b().unwrap_or(s.show_fps),
@@ -253,11 +258,17 @@ impl Settings {
                 _ => {}
             }
         }
+        // Les réglages des versions précédentes enregistraient le mode fenêtré par défaut :
+        // on passe une fois en plein écran (le joueur peut toujours revenir en fenêtré).
+        if version < SETTINGS_VERSION {
+            s.fullscreen = true;
+        }
         s
     }
 
     pub fn save(&self) {
         let mut out = String::from("# Réglages FastFPS (modifiables aussi dans le jeu)\n");
+        let _ = writeln!(out, "version={SETTINGS_VERSION}");
         let _ = writeln!(out, "sensitivity={}", self.sensitivity);
         let _ = writeln!(out, "invert_y={}", self.invert_y);
         let _ = writeln!(out, "fov={}", self.fov);

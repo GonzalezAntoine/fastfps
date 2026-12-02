@@ -40,6 +40,8 @@ pub struct EngineConfig {
     pub screenshot_key: Option<KeyCode>,
     /// Dossier des captures d'écran (dossier courant si `None`).
     pub screenshot_dir: Option<std::path::PathBuf>,
+    /// Ouvre la fenêtre directement en plein écran (sans bordure).
+    pub fullscreen: bool,
 }
 
 impl Default for EngineConfig {
@@ -54,6 +56,7 @@ impl Default for EngineConfig {
             show_stats_in_title: true,
             screenshot_key: Some(KeyCode::F12),
             screenshot_dir: None,
+            fullscreen: false,
         }
     }
 }
@@ -339,7 +342,8 @@ impl<G: Game> ApplicationHandler for App<G> {
         }
         let attrs = Window::default_attributes()
             .with_title(&self.config.title)
-            .with_inner_size(LogicalSize::new(self.config.width, self.config.height));
+            .with_inner_size(LogicalSize::new(self.config.width, self.config.height))
+            .with_fullscreen(self.config.fullscreen.then_some(Fullscreen::Borderless(None)));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {

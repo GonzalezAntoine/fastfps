@@ -7,6 +7,7 @@ use crate::settings::{
     bind_label, is_bindable, is_bindable_button, Action, Bind, Settings, CROSSHAIR_COLORS,
     DETAIL_LEVELS, FPS_LIMITS, VIEW_DISTANCES,
 };
+use crate::custom::{self, MapInfo};
 use crate::speedrun::{format_date, format_time, Records, Results};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +17,7 @@ pub enum Screen {
     Main,
     Settings,
     Records,
+    Maps,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +43,10 @@ pub struct MenuResult {
     pub changed: bool,
     pub start_arena: bool,
     pub start_challenge: bool,
+    /// Jouer cette carte perso (nom de fichier).
+    pub play_map: Option<String>,
+    /// Ouvrir l'éditeur : `Some(None)` = nouvelle carte.
+    pub edit_map: Option<Option<String>>,
 }
 
 /// Ce que le menu doit savoir de la partie.
@@ -57,6 +63,8 @@ pub struct Menu {
     ui: UiState,
     capturing: Option<Action>,
     capture_armed: bool,
+    maps: Vec<MapInfo>,
+    confirm_delete: Option<String>,
     /// La partie a commencé (« Reprendre » au lieu de « Jouer »).
     pub started: bool,
 }
@@ -77,6 +85,8 @@ impl Menu {
             ui: UiState::default(),
             capturing: None,
             capture_armed: false,
+            maps: Vec::new(),
+            confirm_delete: None,
             started: false,
         }
     }
@@ -88,6 +98,13 @@ impl Menu {
     pub fn open(&mut self) {
         self.screen = Screen::Main;
         self.capturing = None;
+    }
+
+    /// Ouvre l'écran « Mes cartes ».
+    pub fn open_maps(&mut self) {
+        self.maps = custom::list();
+        self.confirm_delete = None;
+        self.screen = Screen::Maps;
     }
 
     /// Ouvre directement un onglet des paramètres (0..=3).
@@ -106,7 +123,7 @@ impl Menu {
                 settings.save();
                 self.screen = Screen::Main;
             }
-            Screen::Records => self.screen = Screen::Main,
+            Screen::Records | Screen::Maps => self.screen = Screen::Main,
             Screen::Main if self.started => result.resume = true,
             _ => {}
         }
@@ -209,6 +226,11 @@ impl Menu {
                 Some(MainChoice::Challenge) => result.start_challenge = true,
                 Some(MainChoice::Arena) => result.start_arena = true,
                 Some(MainChoice::Records) => self.screen = Screen::Records,
+                Some(MainChoice::Maps) => {
+                    self.maps = custom::list();
+                    self.confirm_delete = None;
+                    self.screen = Screen::Maps;
+                }
                 Some(MainChoice::Settings) => self.screen = Screen::Settings,
                 Some(MainChoice::Quit) => {
                     settings.save();
@@ -216,6 +238,23 @@ impl Menu {
                 }
                 None => {}
             },
+            Screen::Maps => {
+                let mut maps = std::mem::take(&mut self.maps);
+                let mut confirm = self.confirm_delete.take();
+                match draw_maps(&mut ui, &maps, &mut confirm) {
+                    Some(MapChoice::Back) => self.screen = Screen::Main,
+                    Some(MapChoice::New) => result.edit_map = Some(None),
+                    Some(MapChoice::Play(f)) => result.play_map = Some(f),
+                    Some(MapChoice::Edit(f)) => result.edit_map = Some(Some(f)),
+                    Some(MapChoice::Delete(f)) => {
+                        custom::delete(&f);
+                        maps = custom::list();
+                    }
+                    None => {}
+                }
+                self.maps = maps;
+                self.confirm_delete = confirm;
+            }
             Screen::Records => {
                 if draw_records(&mut ui, info.records, info.challenge_targets) {
                     self.screen = Screen::Main;
@@ -245,6 +284,7 @@ enum MainChoice {
     Challenge,
     Arena,
     Records,
+    Maps,
     Settings,
     Quit,
 }
@@ -267,6 +307,7 @@ fn draw_main(ui: &mut Ui, started: bool, in_challenge: bool, input: &Input, sett
     let challenge_label = if started && in_challenge { "Recommencer le defi" } else { "Defi : Le Calvaire" };
     buttons.push((MainChoice::Challenge, challenge_label));
     buttons.push((MainChoice::Arena, "Arene libre"));
+    buttons.push((MainChoice::Maps, "Mes cartes (editeur)"));
     buttons.push((MainChoice::Records, "Records"));
     buttons.push((MainChoice::Settings, "Parametres"));
     buttons.push((MainChoice::Quit, "Quitter"));
@@ -308,6 +349,77 @@ fn draw_main(ui: &mut Ui, started: bool, in_challenge: bool, input: &Input, sett
     let hy = ui.screen().y - box_h - ui.px(40.0);
     ui.panel(Rect::new(hx, hy, box_w, box_h));
     ui.text(hx + pad, hy + pad, size, ui.theme.text, &help);
+    choice
+}
+
+enum MapChoice {
+    Back,
+    New,
+    Play(String),
+    Edit(String),
+    Delete(String),
+}
+
+/// Écran « Mes cartes » : jouer, éditer, supprimer, créer.
+fn draw_maps(ui: &mut Ui, maps: &[MapInfo], confirm: &mut Option<String>) -> Option<MapChoice> {
+    let screen = ui.screen();
+    let panel = Rect::centered(screen * 0.5, ui.px(900.0).min(screen.x - 20.0), ui.px(620.0).min(screen.y - 20.0));
+    ui.panel(panel);
+    let pad = ui.px(24.0);
+    let title = ui.font(4.0);
+    ui.text(panel.x + pad, panel.y + pad, title, ui.theme.text, "Mes cartes");
+    let mut choice = None;
+
+    let (bw, bh) = (ui.px(240.0), ui.px(40.0));
+    if ui.button(Rect::new(panel.x + panel.w - pad - bw, panel.y + pad - ui.px(6.0), bw, bh), "+ Nouvelle carte") {
+        choice = Some(MapChoice::New);
+    }
+
+    let size = ui.font(2.0);
+    let top = panel.y + pad + Frame::text_height(title) + ui.px(30.0);
+    let row_h = ui.px(46.0);
+    let max_rows = ((panel.h - (top - panel.y) - ui.px(80.0)) / row_h).floor().max(1.0) as usize;
+    if maps.is_empty() {
+        let msg = "Aucune carte. Cree ta premiere carte avec le bouton Nouvelle carte !";
+        ui.text(panel.x + pad, top, size, ui.theme.text_dim, msg);
+    }
+    for (i, m) in maps.iter().take(max_rows).enumerate() {
+        let y = top + i as f32 * row_h;
+        let row = Rect::new(panel.x + pad, y, panel.w - 2.0 * pad, row_h - ui.px(8.0));
+        ui.rect(row, ui.theme.widget);
+        ui.text(row.x + ui.px(12.0), row.y + ui.px(6.0), size, ui.theme.text, &m.name);
+        let info = format!("{} objets, {} cibles", m.objects, m.targets);
+        ui.text(row.x + ui.px(12.0), row.y + ui.px(22.0), size, ui.theme.text_dim, &info);
+        let b = ui.px(118.0);
+        let g = ui.px(8.0);
+        let del = Rect::new(row.x + row.w - b, row.y + ui.px(4.0), b, row.h - ui.px(8.0));
+        let edit = Rect::new(del.x - g - b, del.y, b, del.h);
+        let play = Rect::new(edit.x - g - b, del.y, b, del.h);
+        if ui.button(play, "Jouer") {
+            choice = Some(MapChoice::Play(m.file.clone()));
+        }
+        if ui.button(edit, "Editer") {
+            choice = Some(MapChoice::Edit(m.file.clone()));
+        }
+        let confirming = confirm.as_deref() == Some(m.file.as_str());
+        if ui.button(del, if confirming { "Confirmer ?" } else { "Supprimer" }) {
+            if confirming {
+                choice = Some(MapChoice::Delete(m.file.clone()));
+                *confirm = None;
+            } else {
+                *confirm = Some(m.file.clone());
+            }
+        }
+    }
+    if maps.len() > max_rows {
+        let more = format!("... et {} autres (les plus recentes sont en haut)", maps.len() - max_rows);
+        ui.text(panel.x + pad, top + max_rows as f32 * row_h, size, ui.theme.text_dim, &more);
+    }
+
+    let fh = ui.px(46.0);
+    if ui.button(Rect::new(panel.x + panel.w - pad - ui.px(220.0), panel.y + panel.h - pad - fh, ui.px(220.0), fh), "Retour") {
+        choice = Some(MapChoice::Back);
+    }
     choice
 }
 

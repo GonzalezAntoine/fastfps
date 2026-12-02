@@ -25,6 +25,8 @@ pub struct Records {
     pub pb_splits: Vec<f32>,
     /// Meilleur temps réalisé sur chaque segment (entre deux cibles).
     pub gold: Vec<f32>,
+    /// Fichier de sauvegarde (vide = défi « Le Calvaire »).
+    pub file: String,
 }
 
 fn parse_list(v: &str) -> Vec<f32> {
@@ -36,13 +38,24 @@ fn join(v: &[f32]) -> String {
 }
 
 impl Records {
-    fn path() -> PathBuf {
-        crate::data_dir().join("records.cfg")
+    fn path(&self) -> PathBuf {
+        let file = if self.file.is_empty() { "records.cfg" } else { &self.file };
+        crate::data_dir().join(file)
     }
 
+    /// Records du défi « Le Calvaire ».
     pub fn load() -> Self {
-        let mut r = Records::default();
-        let Ok(text) = std::fs::read_to_string(Self::path()) else { return r };
+        Self::load_file("")
+    }
+
+    /// Records d'une carte perso.
+    pub fn load_map(map_file: &str) -> Self {
+        Self::load_file(&format!("records_{map_file}.cfg"))
+    }
+
+    fn load_file(file: &str) -> Self {
+        let mut r = Records { file: file.to_string(), ..Default::default() };
+        let Ok(text) = std::fs::read_to_string(r.path()) else { return r };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k.trim() {
@@ -71,7 +84,7 @@ impl Records {
         for run in &self.runs {
             let _ = writeln!(out, "run={:.4};{};{}", run.time, run.deaths, run.date);
         }
-        if let Err(e) = std::fs::write(Self::path(), out) {
+        if let Err(e) = std::fs::write(self.path(), out) {
             log::warn!("Impossible d'enregistrer les records : {e}");
         }
     }

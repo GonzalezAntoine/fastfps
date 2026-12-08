@@ -476,6 +476,7 @@ pub fn build(map: &MapData, kit: &Kit, world: &mut CollisionWorld) -> Level {
         hints: Vec::new(),
         target_bob: 0.12,
         kill_boxes,
+        spawn_points: Vec::new(),
         pads,
         pad_glow: kit.pad_glow,
         braziers: Vec::new(),

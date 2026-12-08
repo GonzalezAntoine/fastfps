@@ -141,6 +141,13 @@ pub struct Settings {
     pub crosshair_color: usize,
     /// Astuces affichées pendant le défi.
     pub show_hints: bool,
+    // Son (0..1)
+    pub vol_master: f32,
+    pub vol_effects: f32,
+    pub vol_ambience: f32,
+    pub vol_ui: f32,
+    /// Couper le son quand la fenêtre n'a pas le focus.
+    pub mute_unfocused: bool,
     pub binds: [Bind; 11],
 }
 
@@ -165,6 +172,11 @@ impl Default for Settings {
             crosshair_size: 1.0,
             crosshair_color: 0,
             show_hints: true,
+            vol_master: 0.8,
+            vol_effects: 1.0,
+            vol_ambience: 0.6,
+            vol_ui: 0.7,
+            mute_unfocused: true,
             binds: Action::ALL.map(Action::default_bind),
         }
     }
@@ -245,6 +257,11 @@ impl Settings {
                 "dynamic_fov" => s.dynamic_fov = b().unwrap_or(s.dynamic_fov),
                 "camera_tilt" => s.camera_tilt = b().unwrap_or(s.camera_tilt),
                 "show_hints" => s.show_hints = b().unwrap_or(s.show_hints),
+                "vol_master" => s.vol_master = f().unwrap_or(s.vol_master).clamp(0.0, 1.0),
+                "vol_effects" => s.vol_effects = f().unwrap_or(s.vol_effects).clamp(0.0, 1.0),
+                "vol_ambience" => s.vol_ambience = f().unwrap_or(s.vol_ambience).clamp(0.0, 1.0),
+                "vol_ui" => s.vol_ui = f().unwrap_or(s.vol_ui).clamp(0.0, 1.0),
+                "mute_unfocused" => s.mute_unfocused = b().unwrap_or(s.mute_unfocused),
                 "crosshair_size" => s.crosshair_size = f().unwrap_or(s.crosshair_size).clamp(0.5, 3.0),
                 "crosshair_color" => s.crosshair_color = u().unwrap_or(0).min(CROSSHAIR_COLORS.len() - 1),
                 k if k.starts_with("bind.") => {
@@ -285,6 +302,11 @@ impl Settings {
         let _ = writeln!(out, "dynamic_fov={}", self.dynamic_fov);
         let _ = writeln!(out, "camera_tilt={}", self.camera_tilt);
         let _ = writeln!(out, "show_hints={}", self.show_hints);
+        let _ = writeln!(out, "vol_master={}", self.vol_master);
+        let _ = writeln!(out, "vol_effects={}", self.vol_effects);
+        let _ = writeln!(out, "vol_ambience={}", self.vol_ambience);
+        let _ = writeln!(out, "vol_ui={}", self.vol_ui);
+        let _ = writeln!(out, "mute_unfocused={}", self.mute_unfocused);
         let _ = writeln!(out, "crosshair_size={}", self.crosshair_size);
         let _ = writeln!(out, "crosshair_color={}", self.crosshair_color);
         for a in Action::ALL {

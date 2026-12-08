@@ -18,6 +18,18 @@ const GRIDS: [f32; 4] = [0.25, 0.5, 1.0, 2.0];
 const UNDO_MAX: usize = 200;
 const REACH: f32 = 80.0;
 
+/// Sons demandés par l'éditeur (joués par le jeu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdSound {
+    Place,
+    Delete,
+    Undo,
+    Rotate,
+    Select,
+    Save,
+    Click,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorAction {
     None,
@@ -49,6 +61,8 @@ pub struct Editor {
     ghost: Option<Object>,
     /// Tests de capture : ne pas ouvrir le panneau quand la souris n'est pas capturée.
     pub capture_mode: bool,
+    /// Sons à jouer (vidé par le jeu chaque image).
+    pub sounds: Vec<EdSound>,
 }
 
 fn snap(v: f32, g: f32) -> f32 {
@@ -101,6 +115,7 @@ impl Editor {
             hover: None,
             ghost: None,
             capture_mode: false,
+            sounds: Vec::new(),
         };
         e.rebuild(kit);
         e
@@ -147,6 +162,7 @@ impl Editor {
         match self.map.save() {
             Ok(()) => {
                 self.dirty = false;
+                self.sounds.push(EdSound::Save);
                 self.toast("Carte sauvegardee");
             }
             Err(e) => self.toast(format!("Echec de la sauvegarde : {e}")),
@@ -155,6 +171,7 @@ impl Editor {
 
     fn undo(&mut self, kit: &Kit) {
         if let Some(prev) = self.undo.pop() {
+            self.sounds.push(EdSound::Undo);
             self.map = prev;
             self.dirty = true;
             self.rebuild(kit);
@@ -236,9 +253,11 @@ impl Editor {
         if scroll.abs() > 0.01 {
             let n = Kind::ALL.len() as i32;
             self.kind = ((self.kind as i32 - scroll.signum() as i32).rem_euclid(n)) as usize;
+            self.sounds.push(EdSound::Select);
         }
         if input.key_pressed(KeyCode::KeyR) {
             self.rot = (self.rot + 1) % 4;
+            self.sounds.push(EdSound::Rotate);
         }
         if input.key_pressed(KeyCode::Backspace) {
             self.undo(kit);
@@ -257,12 +276,14 @@ impl Editor {
                 } else {
                     self.map.objects.push(ghost);
                 }
+                self.sounds.push(EdSound::Place);
                 self.rebuild(kit);
             }
         } else if input.mouse_pressed(MouseButton::Right) {
             if let Some(i) = self.hover {
                 self.checkpoint();
                 self.map.objects.remove(i);
+                self.sounds.push(EdSound::Delete);
                 self.rebuild(kit);
                 self.aim();
             }
@@ -275,6 +296,7 @@ impl Editor {
                 self.rot = o.rot;
                 self.material = o.material as usize;
                 self.toast(format!("Copie : {}", o.kind.label()));
+                self.sounds.push(EdSound::Select);
             }
         }
         EditorAction::None
@@ -468,6 +490,9 @@ impl Editor {
             self.panel = false;
         }
         drop(ui);
+        for _ in 0..ui_state.take_clicks().min(1) {
+            self.sounds.push(EdSound::Click);
+        }
         self.ui = ui_state;
         if do_save {
             self.save();

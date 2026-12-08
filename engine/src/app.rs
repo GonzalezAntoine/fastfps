@@ -16,6 +16,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+use crate::audio::Audio;
 use crate::input::Input;
 use crate::mesh::MeshData;
 use crate::render::{Frame, MeshId, RenderStats, Renderer};
@@ -85,11 +86,17 @@ pub struct Context<'a> {
     status: &'a mut String,
     exit: &'a mut bool,
     fps_limit: &'a mut Option<f32>,
+    audio: &'a mut Audio,
 }
 
 impl Context<'_> {
     pub fn input(&self) -> &Input {
         self.input
+    }
+
+    /// Sortie son (silencieuse s'il n'y a pas de périphérique audio).
+    pub fn audio(&mut self) -> &mut Audio {
+        self.audio
     }
 
     pub fn time(&self) -> &Time {
@@ -229,6 +236,7 @@ struct State<G: Game> {
     exit: bool,
     fps_limit: Option<f32>,
     frame_deadline: Option<Instant>,
+    audio: Audio,
     accumulator: f32,
     title_timer: f32,
     screenshot_count: u32,
@@ -245,6 +253,7 @@ macro_rules! context {
             status: &mut $s.status,
             exit: &mut $s.exit,
             fps_limit: &mut $s.fps_limit,
+            audio: &mut $s.audio,
         }
     };
 }
@@ -366,6 +375,7 @@ impl<G: Game> ApplicationHandler for App<G> {
         let mut status = String::new();
         let mut exit = false;
         let mut fps_limit = None;
+        let mut audio = Audio::new();
         let game = G::init(&mut Context {
             window: &window,
             renderer: &mut renderer,
@@ -374,6 +384,7 @@ impl<G: Game> ApplicationHandler for App<G> {
             status: &mut status,
             exit: &mut exit,
             fps_limit: &mut fps_limit,
+            audio: &mut audio,
         });
 
         self.state = Some(State {
@@ -387,6 +398,7 @@ impl<G: Game> ApplicationHandler for App<G> {
             exit,
             fps_limit,
             frame_deadline: None,
+            audio,
             accumulator: 0.0,
             title_timer: 0.0,
             screenshot_count: 0,
@@ -419,9 +431,12 @@ impl<G: Game> ApplicationHandler for App<G> {
             WindowEvent::CursorMoved { position, .. } => {
                 state.input.on_cursor_moved(position.x as f32, position.y as f32);
             }
-            WindowEvent::Focused(false) => {
-                state.input.release_all();
-                set_cursor_grab(&state.window, &mut state.input, false);
+            WindowEvent::Focused(focused) => {
+                state.input.focused = focused;
+                if !focused {
+                    state.input.release_all();
+                    set_cursor_grab(&state.window, &mut state.input, false);
+                }
             }
             WindowEvent::RedrawRequested => {
                 state.tick(&self.config);

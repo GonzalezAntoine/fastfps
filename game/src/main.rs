@@ -10,10 +10,12 @@
 mod challenge;
 mod custom;
 mod editor;
+mod horde;
 mod level;
 mod menu;
 mod models;
 mod settings;
+mod sfx;
 mod speedrun;
 
 use std::f32::consts::TAU;
@@ -21,11 +23,13 @@ use std::f32::consts::TAU;
 use fastfps_engine::noise::Rng;
 use fastfps_engine::prelude::*;
 use custom::{Kit, MapData};
-use editor::{Editor, EditorAction, EyeMeshes};
+use editor::{EdSound, Editor, EditorAction, EyeMeshes};
+use horde::{EnemyKind, EnemyState, Horde, HordeEvent, HordeRecords, PlayerView};
 use level::Level;
 use menu::{Menu, MenuInfo, PerfInfo, Screen};
 use models::MUZZLE;
 use settings::{bind_label, Action, Settings, VIEW_DISTANCES};
+use sfx::Sfx;
 use speedrun::{format_delta, format_time, Records, Results, Run, SplitPopup};
 
 /// Bit qui marque les colliders de cibles ; les 32 bits bas contiennent l'index.
@@ -83,6 +87,14 @@ struct Meshes {
     flash: MeshId,
 }
 
+struct HordeMeshes {
+    ghoul: MeshId,
+    ghoul_eyes: MeshId,
+    brute: MeshId,
+    brute_eyes: MeshId,
+    soul: MeshId,
+}
+
 /// Braise qui flotte dans l'air (ambiance).
 struct Ember {
     position: Vec3,
@@ -121,14 +133,36 @@ enum Mode {
     Challenge,
     /// Carte créée dans l'éditeur (nom de fichier), mêmes règles que le défi.
     Custom(String),
+    /// Survie contre des vagues de démons, dans l'arène.
+    Horde,
 }
 
 impl Mode {
     /// Mode chronométré (défi ou carte perso).
     fn timed(&self) -> bool {
-        !matches!(self, Mode::Arena)
+        matches!(self, Mode::Challenge | Mode::Custom(_))
+    }
+
+    /// Niveau utilisé par le mode (la Horde se joue dans l'arène).
+    fn stage(&self) -> Mode {
+        match self {
+            Mode::Horde => Mode::Arena,
+            m => m.clone(),
+        }
     }
 }
+
+/// Fin de partie en mode Horde.
+#[derive(Clone, Copy, Debug)]
+struct HordeOver {
+    wave: u32,
+    kills: u32,
+    score: u32,
+    record: bool,
+    best: HordeRecords,
+}
+
+const MAX_HEALTH: f32 = 100.0;
 
 /// Un niveau chargé, avec son monde de collision et ses cibles.
 struct Stage {
@@ -206,6 +240,29 @@ struct FpsGame {
     shots: u32,
     hits: u32,
     debug: bool,
+
+    // Son
+    sfx: Sfx,
+    sound_queue: Vec<(Sound, PlayParams)>,
+    step_distance: f32,
+
+    // Horde
+    horde: Horde,
+    horde_records: HordeRecords,
+    horde_over: Option<HordeOver>,
+    health: f32,
+    hurt_flash: f32,
+    shake: f32,
+    heartbeat: f32,
+    beat_timer: f32,
+    /// Grand texte au centre (texte, temps écoulé).
+    banner: Option<(String, f32)>,
+    /// Points du dernier ennemi abattu (points, temps écoulé).
+    kill_popup: Option<(u32, f32)>,
+    /// Le menu était ouvert à l'image précédente (pour les sons d'ouverture / fermeture).
+    menu_was_open: bool,
+    /// Meshes des ennemis de la Horde.
+    horde_meshes: HordeMeshes,
     /// Mode capture automatique (tests) : `FASTFPS_SCREENSHOT=chemin`, `FASTFPS_VIEW=menu|settings:N|game`.
     auto_screenshot: Option<(String, String)>,
     screenshot_taken: bool,
@@ -242,21 +299,324 @@ impl FpsGame {
         std::mem::swap(&mut self.targets, &mut stage.targets);
         let old = std::mem::replace(&mut self.mode, mode);
         if !matches!(old, Mode::Custom(_)) {
-            self.stash.push((old, stage));
+            self.stash.push((old.stage(), stage));
         }
     }
 
-    /// Lance (ou relance) l'arène ou le défi depuis le début.
+    /// Lance (ou relance) l'arène, la Horde ou le défi depuis le début.
     fn start(&mut self, mode: Mode) {
         self.leave_run();
         self.testing = false;
-        if mode != self.mode {
-            if let Some(i) = self.stash.iter().position(|(m, _)| *m == mode) {
+        let wanted = mode.stage();
+        if wanted != self.mode.stage() {
+            if let Some(i) = self.stash.iter().position(|(m, _)| *m == wanted) {
                 let (_, stage) = self.stash.remove(i);
-                self.activate(mode, stage);
+                self.activate(mode.clone(), stage);
             }
         }
+        self.mode = mode;
         self.reset();
+    }
+
+    // ---- Son ---------------------------------------------------------------------
+
+    /// Dessine les ennemis, leurs projectiles et les âmes à ramasser.
+    fn draw_horde(&self, frame: &mut Frame, t: f32) {
+        let m = &self.horde_meshes;
+        for e in &self.horde.enemies {
+            let hurt = e.hurt > 0.0;
+            let (tint, emissive) = if hurt { (Color::WHITE.scale(2.0), 0.8) } else { (Color::WHITE, 0.0) };
+            // Sortie de terre / apparition
+            let rise = match e.state {
+                EnemyState::Spawning(left) => (left / 0.7).clamp(0.0, 1.0),
+                _ => 0.0,
+            };
+            let windup = matches!(e.state, EnemyState::Windup(_));
+            match e.kind {
+                EnemyKind::Ghoul | EnemyKind::Brute => {
+                    let st = horde::stats(e.kind);
+                    let moving = e.vel.length() > 0.5;
+                    let bob = if moving { (e.anim * 12.0).sin().abs() * 0.06 } else { 0.0 };
+                    // Prend son élan (penché en arrière) puis frappe (penché en avant)
+                    let lean = match e.state {
+                        EnemyState::Windup(_) => 0.35,
+                        EnemyState::Recover(_) => -0.25,
+                        _ => 0.0,
+                    };
+                    let rot = Quat::from_rotation_y(e.facing) * Quat::from_rotation_x(lean);
+                    let pos = e.pos + Vec3::Y * (bob - rise * st.height);
+                    let tr = Mat4::from_rotation_translation(rot, pos);
+                    let (body, eyes) = if e.kind == EnemyKind::Ghoul { (m.ghoul, m.ghoul_eyes) } else { (m.brute, m.brute_eyes) };
+                    frame.draw_emissive(body, tr, tint, emissive);
+                    frame.draw_emissive(eyes, tr, Color::WHITE, 1.0);
+                    if windup {
+                        frame.point_light(e.center() + Vec3::Y * 0.3, Color::hex(0xff3a1a), 2.5, 5.0);
+                    }
+                    // Barre de vie au-dessus des brutes
+                    if e.kind == EnemyKind::Brute && e.hp_fraction() < 1.0 {
+                        let top = e.pos + Vec3::Y * (st.height + 0.5);
+                        let right = self.camera.right() * 0.8;
+                        frame.line(top - right, top + right, Color::BLACK.with_alpha(0.6));
+                        frame.line(top - right, top - right + right * 2.0 * e.hp_fraction(), Color::hex(0xff3b2f));
+                    }
+                }
+                EnemyKind::Eye => {
+                    let to_cam = (self.camera.position - e.pos).normalize_or_zero();
+                    let rot = Quat::from_rotation_arc(Vec3::Z, to_cam);
+                    let scale = 1.2 * (1.0 - rise * 0.8);
+                    let tr = Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, e.pos);
+                    frame.draw_emissive(self.meshes.eye_body, tr, tint, emissive.max(0.05));
+                    let iris = if windup { Color::hex(0xffe066) } else { Color::hex(0xff5a1f) };
+                    frame.draw_emissive(self.meshes.eye_iris, tr, iris, 1.0);
+                    frame.point_light(e.pos + to_cam, iris, if windup { 2.5 } else { 1.0 }, 6.0);
+                }
+            }
+        }
+        for p in &self.horde.projectiles {
+            let s = 0.32 + 0.05 * (t * 30.0).sin();
+            let tr = Mat4::from_scale_rotation_translation(Vec3::splat(s), Quat::from_rotation_y(t * 9.0), p.pos);
+            frame.draw_emissive(self.meshes.flash, tr, Color::hex(0xff7a2a), 1.0);
+            frame.point_light(p.pos, Color::hex(0xff6a2a), 2.0, 7.0);
+        }
+        for pk in &self.horde.pickups {
+            let pos = pk.pos + Vec3::Y * (0.2 * (t * 2.5).sin());
+            let tr = Mat4::from_rotation_translation(Quat::from_rotation_y(t * 1.5), pos);
+            let blink = pk.life > 5.0 || (t * 8.0).sin() > 0.0;
+            if blink {
+                frame.draw_emissive(m.soul, tr, Color::hex(0xff4a5a), 0.9);
+                frame.point_light(pos, Color::hex(0xff4a5a), 1.5, 6.0);
+            }
+        }
+    }
+
+    /// Pas, sauts, atterrissages, glissades…
+    fn movement_sounds(&mut self, ev: &MoveEvents, dt: f32) {
+        let speed = self.player.horizontal_speed();
+        let grounded = self.player.is_grounded();
+        let wall = self.player.is_wall_running();
+        let walking = grounded && !self.player.is_sliding() && speed > 1.5;
+        if walking || wall {
+            self.step_distance += speed * dt;
+            let stride = if wall { 1.9 } else if speed > 8.0 { 2.7 } else { 2.2 };
+            if self.step_distance >= stride {
+                self.step_distance = 0.0;
+                let s = self.sfx.any(|s| &s.steps);
+                let pitch = self.sfx.vary(if wall { 1.15 } else { 1.0 });
+                self.sound(s, (0.16 + speed * 0.012).min(0.32), pitch);
+            }
+        } else if grounded {
+            self.step_distance = 1.5; // le prochain pas arrive vite
+        }
+        let cloth = |g: &mut Self, vol: f32, pitch: f32| {
+            let s = g.sfx.any(|s| &s.cloth);
+            let p = g.sfx.vary(pitch);
+            g.sound(s, vol, p);
+        };
+        let step = |g: &mut Self, vol: f32, pitch: f32| {
+            let s = g.sfx.any(|s| &s.steps);
+            let p = g.sfx.vary(pitch);
+            g.sound(s, vol, p);
+        };
+        if ev.jumped {
+            cloth(self, 0.3, 1.0);
+            step(self, 0.2, 1.0);
+        }
+        if ev.air_jumped {
+            let s = self.sfx.force[0].clone();
+            self.sound(s, 0.22, 1.8);
+            cloth(self, 0.25, 1.2);
+        }
+        if ev.wall_jumped {
+            step(self, 0.3, 1.1);
+            cloth(self, 0.35, 1.0);
+        }
+        if ev.landed && ev.land_speed > 3.0 {
+            let v = ((ev.land_speed - 3.0) / 18.0).clamp(0.1, 0.6);
+            let s = self.sfx.thud.clone();
+            let p = self.sfx.vary(0.9);
+            self.sound(s, v, p);
+            if ev.land_speed > 15.0 {
+                let s = self.sfx.boom[0].clone();
+                self.sound(s, 0.25, 1.8);
+            }
+        }
+        if ev.slide_started {
+            let s = self.sfx.scratch.clone();
+            self.sound(s, 0.35, 0.6);
+        }
+        if ev.wall_run_started {
+            cloth(self, 0.3, 1.3);
+        }
+        if ev.mantled {
+            cloth(self, 0.3, 0.9);
+            step(self, 0.25, 0.9);
+        }
+    }
+
+    /// Un pas du mode Horde : IA, dégâts, sons et effets.
+    fn update_horde(&mut self, dt: f32) {
+        let view = PlayerView { feet: self.player.position, eye: self.player.eye_position(), velocity: self.player.velocity };
+        let spawns = self.level.spawn_points.clone();
+        let events = self.horde.update(&self.world, view, &spawns, dt);
+        for e in events {
+            match e {
+                HordeEvent::WaveIncoming => {
+                    let s = self.sfx.tick.clone();
+                    self.sound_ui(s, 0.5);
+                }
+                HordeEvent::WaveStarted(n) => {
+                    self.banner = Some((format!("Vague {n}"), 0.0));
+                    let s = self.sfx.bong.clone();
+                    self.sound_ui(s, 0.8);
+                    let s = self.sfx.boom[0].clone();
+                    self.sound(s, 0.4, 0.5);
+                }
+                HordeEvent::WaveCleared(n) => {
+                    self.banner = Some((format!("Vague {n} repoussee"), 0.0));
+                    let s = self.sfx.confirm_big.clone();
+                    self.sound_ui(s, 0.7);
+                    self.health = (self.health + 25.0).min(MAX_HEALTH);
+                }
+                HordeEvent::Spawned(pos, kind) => {
+                    let up = if kind == EnemyKind::Eye { Vec3::ZERO } else { Vec3::Y };
+                    self.burst(pos + up * 0.2, Vec3::Y, 16, Color::hex(0x3a0808), 5.0, 8.0);
+                    let s = self.sfx.boom[0].clone();
+                    self.sound_at(s, pos, 0.4, 1.4);
+                }
+                HordeEvent::Windup(pos, kind) => {
+                    let (s, vol, pitch) = match kind {
+                        EnemyKind::Ghoul => (self.sfx.any(|s| &s.slash), 0.35, 1.3),
+                        EnemyKind::Brute => (self.sfx.boom[0].clone(), 0.5, 0.8),
+                        EnemyKind::Eye => (self.sfx.force[0].clone(), 0.25, 0.5),
+                    };
+                    self.sound_at(s, pos, vol, pitch);
+                }
+                HordeEvent::PlayerHit { damage, from, knockback } => self.hurt_player(damage, from, knockback),
+                HordeEvent::Shot(pos) => {
+                    let s = self.sfx.any(|s| &s.laser);
+                    self.sound_at(s, pos, 0.5, 0.55);
+                }
+                HordeEvent::Explosion(pos) => {
+                    self.burst(pos, Vec3::Y, 14, Color::hex(0xff7a2a), 5.0, 6.0);
+                    let s = self.sfx.boom[0].clone();
+                    self.sound_at(s, pos, 0.45, 1.6);
+                }
+                HordeEvent::Healed(pos, heal) => {
+                    self.health = (self.health + heal).min(MAX_HEALTH);
+                    self.burst(pos, Vec3::Y, 12, Color::hex(0xff5a6a), 3.0, -2.0);
+                    let s = self.sfx.glass.clone();
+                    self.sound_ui(s, 0.6);
+                }
+            }
+        }
+        // Le joueur ne traverse pas les ennemis au sol.
+        // Ce sont surtout les ennemis qui s'écartent : un joueur immobile ne doit pas être
+        // poussé (vers la lave, un tremplin…). Aucun déplacement ne fait entrer dans un mur.
+        let r = self.player.radius;
+        let player_height = self.player.current_height();
+        for e in &mut self.horde.enemies {
+            if e.kind == EnemyKind::Eye {
+                continue;
+            }
+            let st = horde::stats(e.kind);
+            let mut d = self.player.position - e.pos;
+            let dy = d.y;
+            d.y = 0.0;
+            let min = st.radius + r;
+            let len = d.length();
+            if len < min && dy > -1.8 && dy < st.height {
+                let n = if len > 1e-3 { d / len } else { Vec3::X };
+                let overlap = min - len;
+                let enemy_to = e.body.position - n * overlap * 0.75;
+                if !e.body.overlaps_at(&self.world, enemy_to, e.body.current_height()) {
+                    e.body.position = enemy_to;
+                    e.pos = enemy_to;
+                }
+                let player_to = self.player.position + n * overlap * 0.25;
+                if !self.player.overlaps_at(&self.world, player_to, player_height) {
+                    self.player.position = player_to;
+                }
+            }
+        }
+        // Battement de cœur quand la vie est basse
+        if self.health < 30.0 && self.horde_over.is_none() {
+            self.beat_timer -= dt;
+            if self.beat_timer <= 0.0 {
+                self.beat_timer = 0.9;
+                let s = self.sfx.thud.clone();
+                self.sound_ui(s, 0.45);
+            }
+        }
+    }
+
+    /// Joue les sons demandés par l'éditeur.
+    fn editor_sounds(&mut self) {
+        let list = self.editor.as_mut().map(|e| std::mem::take(&mut e.sounds)).unwrap_or_default();
+        for s in list {
+            let (snd, vol) = match s {
+                EdSound::Place => (self.sfx.drop.clone(), 0.6),
+                EdSound::Delete => (self.sfx.ui_close.clone(), 0.6),
+                EdSound::Undo => (self.sfx.ui_back.clone(), 0.6),
+                EdSound::Rotate => (self.sfx.ui_toggle.clone(), 0.5),
+                EdSound::Select => (self.sfx.tick.clone(), 0.5),
+                EdSound::Save => (self.sfx.confirm.clone(), 0.6),
+                EdSound::Click => (self.sfx.ui_click.clone(), 0.5),
+            };
+            self.sound_ui(snd, vol);
+        }
+    }
+
+    fn sound(&mut self, s: Sound, volume: f32, pitch: f32) {
+        self.sound_queue.push((s, PlayParams { volume, pitch, ..Default::default() }));
+    }
+
+    fn sound_at(&mut self, s: Sound, at: Vec3, volume: f32, pitch: f32) {
+        self.sound_queue.push((s, PlayParams { volume, pitch, position: Some(at), ..Default::default() }));
+    }
+
+    fn sound_ui(&mut self, s: Sound, volume: f32) {
+        self.sound_queue.push((s, PlayParams { volume, bus: Bus::Ui, ..Default::default() }));
+    }
+
+    fn flush_sounds(&mut self, ctx: &mut Context) {
+        for (s, p) in self.sound_queue.drain(..) {
+            ctx.audio().play(&s, p);
+        }
+    }
+
+    /// Dégâts reçus (mode Horde).
+    fn hurt_player(&mut self, damage: f32, from: Vec3, knockback: Vec3) {
+        if self.horde_over.is_some() {
+            return;
+        }
+        self.health -= damage;
+        self.hurt_flash = 0.35;
+        self.shake = (self.shake + damage * 0.02).min(0.5);
+        let s = self.sfx.any(|s| &s.slash);
+        let p = self.sfx.vary(0.8);
+        self.sound_at(s, from, 0.7, p);
+        let s = self.sfx.thud.clone();
+        self.sound(s, 0.5, 0.7);
+        if knockback != Vec3::ZERO {
+            let v = self.player.velocity;
+            self.player.launch(Vec3::new(v.x * 0.3 + knockback.x, knockback.y.max(v.y), v.z * 0.3 + knockback.z));
+        }
+        if self.health <= 0.0 {
+            self.health = 0.0;
+            let mut best = self.horde_records;
+            let record = best.submit(self.horde.wave, self.horde.score, self.horde.kills);
+            best.save();
+            self.horde_records = best;
+            self.horde_over = Some(HordeOver {
+                wave: self.horde.wave,
+                kills: self.horde.kills,
+                score: self.horde.score,
+                record,
+                best,
+            });
+            let s = self.sfx.boom[1].clone();
+            self.sound(s, 0.8, 0.5);
+        }
     }
 
     /// Lance une carte perso (`testing` : depuis l'éditeur).
@@ -351,14 +711,24 @@ impl FpsGame {
         self.records = match &self.mode {
             Mode::Challenge => Records::load(),
             Mode::Custom(file) => Records::load_map(file),
-            Mode::Arena => Records::default(),
+            Mode::Arena | Mode::Horde => Records::default(),
         };
+        let horde = self.mode == Mode::Horde;
         for i in 0..self.targets.len() {
             if let Some(id) = self.targets[i].collider.take() {
                 self.world.remove(id);
             }
-            self.spawn_target(i);
+            if horde {
+                self.targets[i].respawn_in = f32::INFINITY; // pas de cibles en Horde
+            } else {
+                self.spawn_target(i);
+            }
         }
+        self.horde = Horde::new(self.rng.next_u32() as u64);
+        self.horde_over = None;
+        self.health = MAX_HEALTH;
+        self.hurt_flash = 0.0;
+        self.shake = 0.0;
         self.player.teleport(self.level.spawn);
         self.camera.yaw = self.level.spawn_yaw;
         self.camera.pitch = 0.0;
@@ -389,6 +759,7 @@ impl FpsGame {
             gold: self.records.is_gold(index, &self.run.splits),
             shown: 0.0,
         });
+        let gold = self.run.popup.is_some_and(|p| p.gold);
         if self.run.splits.len() == self.targets.len() {
             self.run.finished = true;
             self.run.running = false;
@@ -399,12 +770,21 @@ impl FpsGame {
             } else {
                 let rank = self.records.submit(t, self.run.deaths, &self.run.splits);
                 self.records.save();
-                if self.mode.timed() {
+                if self.mode == Mode::Challenge {
                     self.challenge_records = Records::load();
                 }
                 rank
             };
             self.results = Some(Results { time: t, deaths: self.run.deaths, rank, previous_best });
+            let s = self.sfx.confirm_big.clone();
+            self.sound_ui(s, 0.9);
+            if rank == Some(0) {
+                let s = self.sfx.record.clone();
+                self.sound_ui(s, 0.8);
+            }
+        } else if gold {
+            let s = self.sfx.glass.clone();
+            self.sound_ui(s, 0.6);
         }
     }
 
@@ -486,8 +866,42 @@ impl FpsGame {
         let muzzle = self.view_model_matrix().transform_point3(MUZZLE);
         self.recoil = (self.recoil + 0.2).min(1.6);
 
+        // Coup de feu : explosion « croquante » + déclic métallique
+        let s = self.sfx.any(|s| &s.gun);
+        let p = self.sfx.vary(1.35);
+        self.sound(s, 0.42, p);
+        let s = self.sfx.gun_click.clone();
+        self.sound(s, 0.16, 1.4);
+
         let challenge = self.mode.timed();
         let range = if challenge { CHALLENGE_RANGE } else { 400.0 };
+
+        // Mode Horde : un ennemi plus proche que le décor prend le coup.
+        if self.mode == Mode::Horde {
+            let wall = self.world.raycast(&ray, range).map_or(range, |h| h.distance);
+            if let Some((i, _, point)) = self.horde.raycast(&ray, wall) {
+                self.hits += 1;
+                self.hit_marker = 0.12;
+                self.burst(point, -ray.direction, 6, Color::hex(0x8a1410), 4.0, 14.0);
+                let s = self.sfx.any(|s| &s.slime);
+                let p = self.sfx.vary(1.5);
+                self.sound_at(s, point, 0.45, p);
+                if let Some(kill) = self.horde.damage(i, 1.0) {
+                    let big = kill.kind == EnemyKind::Brute;
+                    self.burst(kill.pos, Vec3::Y, if big { 40 } else { 22 }, Color::hex(0x6a0a0a), 7.0, 16.0);
+                    self.burst(kill.pos, Vec3::Y, 12, Color::hex(0xff7a2a), 5.0, 4.0);
+                    let s = self.sfx.any(|s| &s.gun);
+                    self.sound_at(s, kill.pos, 0.6, if big { 0.5 } else { 0.7 });
+                    let s = self.sfx.tick.clone();
+                    self.sound_ui(s, 0.5);
+                    self.hit_marker = 0.2;
+                    self.kill_popup = Some((kill.score, 0.0));
+                }
+                self.tracers.push(Tracer { from: muzzle, to: point, life: TRACER_LIFE });
+                return;
+            }
+        }
+
         let end = match self.world.raycast(&ray, range) {
             Some(hit) if hit.user & TAG_TARGET != 0 => {
                 let i = (hit.user & 0xffff_ffff) as usize;
@@ -505,10 +919,19 @@ impl FpsGame {
                 self.score += 1;
                 self.hits += 1;
                 self.hit_marker = 0.15;
+                let s = self.sfx.any(|s| &s.slime);
+                self.sound_at(s, pos, 0.7, 1.0);
+                let s = self.sfx.any(|s| &s.gun);
+                self.sound_at(s, pos, 0.45, 0.65);
+                let s = self.sfx.tick.clone();
+                self.sound_ui(s, 0.45);
                 hit.point
             }
             Some(hit) => {
                 self.burst(hit.point, hit.normal, 7, Color::hex(0xffa040), 4.5, 18.0);
+                let s = self.sfx.any(|s| &s.impact);
+                let p = self.sfx.vary(0.9);
+                self.sound_at(s, hit.point, 0.35, p);
                 hit.point
             }
             None => ray.at(range),
@@ -527,6 +950,9 @@ impl FpsGame {
         self.fov_kick = 12.0;
         let at = self.player.position + Vec3::Y;
         self.burst(at, -dir, 10, Color::hex(0xff3b2f), 4.0, 0.0);
+        let s = self.sfx.any(|s| &s.thruster);
+        let p = self.sfx.vary(1.35);
+        self.sound(s, 0.45, p);
     }
 
     fn try_flash(&mut self, input: &Input) {
@@ -542,6 +968,13 @@ impl FpsGame {
             let gold = Color::hex(0xffb03b);
             self.burst(from, Vec3::Y, 18, gold, 3.0, -2.0);
             self.burst(to + Vec3::Y, Vec3::Y, 14, gold, 2.0, -2.0);
+            let s = self.sfx.force[1].clone();
+            self.sound(s, 0.5, 1.5);
+            let s = self.sfx.glitch.clone();
+            self.sound(s, 0.3, 1.0);
+        } else {
+            let s = self.sfx.error.clone();
+            self.sound_ui(s, 0.35); // aucun point d'arrivée possible
         }
     }
 
@@ -588,7 +1021,11 @@ impl FpsGame {
             let w = Frame::text_width(&score, font);
             frame.text_shadowed(screen.x - w - 14.0 * k, 12.0 * k, font, Color::WHITE, &score);
         } else {
-            self.draw_speedrun_hud(ctx, frame, k, font);
+            if self.mode == Mode::Horde {
+                self.draw_horde_hud(frame, k, font);
+            } else {
+                self.draw_speedrun_hud(ctx, frame, k, font);
+            }
         }
 
         // État du mouvement + vitesse (sous le réticule)
@@ -669,6 +1106,79 @@ impl FpsGame {
         }
         if self.death_flash > 0.0 {
             frame.ui_rect(0.0, 0.0, screen.x, screen.y, Color::hex(0x6a0000).with_alpha(self.death_flash * 1.5));
+        }
+        if self.hurt_flash > 0.0 {
+            frame.vignette((self.hurt_flash * 2.5).min(0.9), Color::hex(0x8a0000));
+        }
+    }
+
+    /// Vie, vague, ennemis restants, score (mode Horde).
+    fn draw_horde_hud(&self, frame: &mut Frame, k: f32, font: f32) {
+        let screen = frame.screen_size();
+        let cx = screen.x * 0.5;
+        let bone = Color::hex(0xe8dcc4);
+        let blood = Color::hex(0xd8261a);
+
+        // Vague
+        let big = (4.0 * k).round();
+        let (title, sub) = if self.horde.countdown > 0.0 {
+            (format!("Vague {} dans {:.0}", self.horde.wave + 1, self.horde.countdown.ceil()), "Prepare-toi".to_string())
+        } else {
+            (format!("Vague {}", self.horde.wave), format!("{} ennemis restants", self.horde.remaining()))
+        };
+        let w = Frame::text_width(&title, big);
+        frame.ui_rect(cx - w * 0.5 - 14.0 * k, 8.0 * k, w + 28.0 * k, 40.0 * k, Color::hex(0x0c0809).with_alpha(0.7));
+        frame.text_shadowed(cx - w * 0.5, 14.0 * k, big, blood, &title);
+        let w = Frame::text_width(&sub, font);
+        frame.text_shadowed(cx - w * 0.5, 56.0 * k, font, bone, &sub);
+
+        // Score et record (à droite)
+        let lines = [
+            format!("Score {}   Tues {}", self.horde.score, self.horde.kills),
+            format!("Record : vague {}  ({} pts)", self.horde_records.best_wave, self.horde_records.best_score),
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            let w = Frame::text_width(line, font);
+            frame.text_shadowed(screen.x - w - 14.0 * k, (12.0 + i as f32 * 16.0) * k, font, Color::WHITE, line);
+        }
+
+        // Barre de vie (en bas à gauche)
+        let (bw, bh) = (280.0 * k, 20.0 * k);
+        let (x, y) = (24.0 * k, screen.y - 48.0 * k);
+        let frac = (self.health / MAX_HEALTH).clamp(0.0, 1.0);
+        frame.ui_rect(x - 3.0 * k, y - 3.0 * k, bw + 6.0 * k, bh + 6.0 * k, Color::hex(0x0c0809).with_alpha(0.8));
+        frame.ui_rect(x, y, bw, bh, Color::hex(0x2a0c0c));
+        let low = frac < 0.3;
+        let pulse = if low { 0.75 + 0.25 * (self.heartbeat * 6.0).sin() } else { 1.0 };
+        frame.ui_gradient(x, y, bw * frac, bh, [
+            Color::hex(0xff3b2f).scale(pulse),
+            Color::hex(0xff3b2f).scale(pulse),
+            Color::hex(0x8a1410).scale(pulse),
+            Color::hex(0x8a1410).scale(pulse),
+        ]);
+        let hp = format!("{:.0}", self.health.ceil());
+        frame.text_shadowed(x + 8.0 * k, y + (bh - Frame::text_height(font)) * 0.5, font, Color::WHITE, &hp);
+        frame.text_shadowed(x, y - 20.0 * k, font, bone, "Vie");
+
+        // Bannière de vague (grande, au centre, qui s'efface)
+        if let Some((text, t)) = &self.banner {
+            let a = (2.5 - t).clamp(0.0, 1.0);
+            let size = (6.0 * k).round();
+            let w = Frame::text_width(text, size);
+            frame.text_shadowed(cx - w * 0.5, screen.y * 0.3, size, blood.with_alpha(a), text);
+        }
+        // Points du dernier ennemi abattu, près du réticule
+        if let Some((pts, t)) = self.kill_popup {
+            let text = format!("+{pts}");
+            let w = Frame::text_width(&text, font);
+            let y = screen.y * 0.5 - 30.0 * k - t * 30.0 * k;
+            frame.text_shadowed(cx - w * 0.5, y, font, Color::hex(0xffc94a).with_alpha(1.0 - t / 0.9), &text);
+        }
+
+        // Vie basse : bords rouges qui battent
+        if low && self.horde_over.is_none() {
+            let a = 0.35 + 0.25 * (self.heartbeat * 6.0).sin();
+            frame.vignette(a, Color::hex(0x6a0000));
         }
     }
 
@@ -790,6 +1300,12 @@ impl Game for FpsGame {
         }
 
         let kit = Kit::new(Some(ctx));
+        let sfx = Sfx::load();
+        // Ambiance de l'éclipse, en boucle pendant toute la partie
+        ctx.audio().play(
+            &sfx.ambience,
+            PlayParams { volume: 0.55, bus: Bus::Ambience, looping: true, ..Default::default() },
+        );
         let mut game = Self {
             mode: Mode::Arena,
             stash: vec![(Mode::Challenge, stash)],
@@ -831,6 +1347,27 @@ impl Game for FpsGame {
             shots: 0,
             hits: 0,
             debug: false,
+            sfx,
+            sound_queue: Vec::new(),
+            step_distance: 0.0,
+            horde: Horde::new(7),
+            horde_records: HordeRecords::load(),
+            horde_over: None,
+            health: MAX_HEALTH,
+            hurt_flash: 0.0,
+            shake: 0.0,
+            heartbeat: 0.0,
+            beat_timer: 0.0,
+            banner: None,
+            kill_popup: None,
+            menu_was_open: true,
+            horde_meshes: HordeMeshes {
+                ghoul: ctx.create_mesh(&models::ghoul()),
+                ghoul_eyes: ctx.create_mesh(&models::ghoul_eyes()),
+                brute: ctx.create_mesh(&models::brute()),
+                brute_eyes: ctx.create_mesh(&models::brute_eyes()),
+                soul: ctx.create_mesh(&models::soul_orb()),
+            },
             auto_screenshot,
             screenshot_taken: false,
         };
@@ -853,6 +1390,35 @@ impl Game for FpsGame {
         }
         if view == "maps" {
             game.menu.open_maps();
+        }
+        if view == "credits" {
+            game.menu.screen = Screen::Credits;
+        }
+        if view == "settings_sound" {
+            game.menu.open_settings(5);
+        }
+        if let Some(rest) = view.strip_prefix("horde") {
+            // horde      → vague 1 lancée tout de suite
+            // horde:over → écran de fin de partie
+            game.start(Mode::Horde);
+            game.horde.countdown = 0.05;
+            if rest == ":show" {
+                // Un exemplaire de chaque démon face à la caméra
+                game.horde.countdown = 1000.0;
+                let base = game.player.position;
+                game.horde.spawn_now(EnemyKind::Ghoul, base + vec3(-3.0, 0.1, -9.0));
+                game.horde.spawn_now(EnemyKind::Brute, base + vec3(2.5, 0.1, -12.0));
+                game.horde.spawn_now(EnemyKind::Eye, base + vec3(0.0, 4.0, -14.0));
+            }
+            if rest == ":over" {
+                game.horde_over = Some(HordeOver {
+                    wave: 7,
+                    kills: 64,
+                    score: 18_400,
+                    record: true,
+                    best: HordeRecords { best_wave: 7, best_score: 18_400, best_kills: 64 },
+                });
+            }
         }
         if let Some(rest) = view.strip_prefix("editor") {
             // editor            → nouvelle carte
@@ -891,7 +1457,8 @@ impl Game for FpsGame {
         // Capture automatique (tests du rendu sans jouer).
         if let Some((path, _)) = &self.auto_screenshot {
             let t = ctx.time().elapsed();
-            if t >= 2.5 && !self.screenshot_taken {
+            let at: f32 = std::env::var("FASTFPS_SHOT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(2.5);
+            if t >= at && !self.screenshot_taken {
                 ctx.screenshot(path.clone());
                 self.screenshot_taken = true;
             } else if self.screenshot_taken {
@@ -908,9 +1475,31 @@ impl Game for FpsGame {
             self.debug = !self.debug;
         }
 
+        // Volumes (son coupé si la fenêtre n'a pas le focus, selon le réglage)
+        let s = &self.settings;
+        let focused = ctx.input().window_focused();
+        let master = if s.mute_unfocused && !focused { 0.0 } else { s.vol_master };
+        let (fx, amb, ui) = (s.vol_effects, s.vol_ambience, s.vol_ui);
+        ctx.audio().set_volumes(master, fx, amb, ui);
+
         // Effets qui s'estompent même en pause
         self.screen_flash = (self.screen_flash - dt).max(0.0);
         self.death_flash = (self.death_flash - dt).max(0.0);
+        self.hurt_flash = (self.hurt_flash - dt).max(0.0);
+        self.shake = (self.shake - dt * 1.5).max(0.0);
+        self.heartbeat += dt;
+        if let Some((_, t)) = &mut self.banner {
+            *t += dt;
+        }
+        if self.banner.as_ref().is_some_and(|(_, t)| *t > 2.5) {
+            self.banner = None;
+        }
+        if let Some((_, t)) = &mut self.kill_popup {
+            *t += dt;
+        }
+        if self.kill_popup.is_some_and(|(_, t)| t > 0.9) {
+            self.kill_popup = None;
+        }
         if let Some(p) = &mut self.run.popup {
             p.shown += dt;
         }
@@ -921,8 +1510,25 @@ impl Game for FpsGame {
                 Some(editor) => editor.update(ctx, &self.settings, &self.kit),
                 None => EditorAction::None,
             };
+            self.editor_sounds();
             self.handle_editor_action(ctx, action);
             ctx.set_status("Editeur");
+            return;
+        }
+
+        // Fin de partie (Horde) : la partie est figée.
+        if self.horde_over.is_some() {
+            if ctx.cursor_grabbed() {
+                ctx.set_cursor_grab(false);
+            }
+            if self.settings.pressed(ctx.input(), Action::Restart) {
+                self.restart();
+                ctx.set_cursor_grab(true);
+            } else if ctx.input().key_pressed(KeyCode::Escape) {
+                self.horde_over = None;
+                self.menu.open();
+            }
+            ctx.set_status("Partie terminee");
             return;
         }
 
@@ -961,7 +1567,7 @@ impl Game for FpsGame {
         }
 
         // Recommencer instantanément
-        if self.mode.timed() && self.settings.pressed(ctx.input(), Action::Restart) {
+        if (self.mode.timed() || self.mode == Mode::Horde) && self.settings.pressed(ctx.input(), Action::Restart) {
             self.restart();
             return;
         }
@@ -1029,7 +1635,7 @@ impl Game for FpsGame {
     }
 
     fn fixed_update(&mut self, ctx: &mut Context) {
-        if self.menu.is_open() || self.results.is_some() || self.editing() {
+        if self.menu.is_open() || self.results.is_some() || self.horde_over.is_some() || self.editing() {
             return; // jeu en pause
         }
         let dt = ctx.time().fixed_delta();
@@ -1069,26 +1675,41 @@ impl Game for FpsGame {
             let at = self.player.position;
             self.burst(at, Vec3::NEG_Y, 6, Color::WHITE.with_alpha(0.8), 2.5, 4.0);
         }
+        self.movement_sounds(&ev, dt);
 
         // Tremplins
         let feet = self.player.position;
+        let mut launched = false;
         for pad in &self.level.pads {
             let d = Vec3::new(feet.x - pad.position.x, 0.0, feet.z - pad.position.z).length();
             if d < pad.radius && (feet.y - pad.position.y).abs() < 0.45 && self.player.velocity.y <= 1.0 {
                 let v = self.player.velocity;
                 self.player.launch(Vec3::new(v.x * 0.6 + pad.launch.x, pad.launch.y, v.z * 0.6 + pad.launch.z));
                 self.fov_kick = 10.0;
+                launched = true;
             }
+        }
+        if launched {
+            let s = self.sfx.force[2].clone();
+            self.sound(s, 0.55, 0.7);
+            let s = self.sfx.any(|s| &s.thruster);
+            self.sound(s, 0.35, 0.8);
         }
 
         // Checkpoints : le dernier touché devient le point de réapparition
         let feet = self.player.position;
+        let mut reached = false;
         for (i, (cp, _)) in self.level.checkpoints.iter().enumerate() {
             let close = Vec3::new(feet.x - cp.x, 0.0, feet.z - cp.z).length() < 3.0 && (feet.y - cp.y).abs() < 2.5;
             if close && i != self.run.checkpoint {
                 self.run.checkpoint = i;
                 self.screen_flash = self.screen_flash.max(0.06);
+                reached = i > 0;
             }
+        }
+        if reached {
+            let s = self.sfx.bong.clone();
+            self.sound_ui(s, 0.55);
         }
 
         // Chute dans le vide ou contact avec la lave
@@ -1107,6 +1728,15 @@ impl Game for FpsGame {
                 self.run.deaths += 1;
                 self.death_flash = 0.35;
             }
+            let s = self.sfx.boom[1].clone();
+            self.sound(s, 0.5, 0.6);
+            if self.mode == Mode::Horde {
+                self.hurt_player(25.0, respawn, Vec3::ZERO); // tomber coûte cher
+            }
+        }
+
+        if self.mode == Mode::Horde {
+            self.update_horde(dt);
         }
 
         // Cibles : elles flottent (collider déplacé) et réapparaissent après un délai.
@@ -1131,10 +1761,13 @@ impl Game for FpsGame {
 
     fn render(&mut self, ctx: &mut Context, frame: &mut Frame) {
         let dt = ctx.time().delta();
+        self.flush_sounds(ctx);
         let s = &self.settings;
 
         // --- Caméra ---
-        self.camera.position = self.player.interpolated_eye(ctx.time().alpha()) - Vec3::Y * self.land_dip;
+        let t0 = ctx.time().elapsed();
+        let shake = vec3((t0 * 53.0).sin(), (t0 * 67.0).sin(), (t0 * 59.0).sin()) * self.shake * 0.12;
+        self.camera.position = self.player.interpolated_eye(ctx.time().alpha()) - Vec3::Y * self.land_dip + shake;
         let screen = frame.screen_size();
         let aspect = screen.x / screen.y.max(1.0);
         let mut hfov = s.fov;
@@ -1159,13 +1792,17 @@ impl Game for FpsGame {
         frame.environment.fog_density = fog * 1.3;
         frame.camera = self.camera;
         let t = ctx.time().elapsed();
+        let (listen_pos, listen_right) = (self.camera.position, self.camera.right());
+        ctx.audio().set_listener(listen_pos, listen_right);
 
         // --- Éditeur ---
         if self.editing() {
             let mut action = EditorAction::None;
+            let fov_y = 2.0 * ((self.settings.fov.to_radians() * 0.5).tan() / aspect).atan();
             if let Some(editor) = &mut self.editor {
-                editor.camera.fov_y = 2.0 * ((s.fov.to_radians() * 0.5).tan() / aspect).atan();
+                editor.camera.fov_y = fov_y;
                 editor.camera.far = far;
+                ctx.audio().set_listener(editor.camera.position, editor.camera.right());
                 let eyes = EyeMeshes { body: self.meshes.eye_body, iris: self.meshes.eye_iris };
                 editor.render(frame, &self.kit, &eyes, t);
                 frame.vignette(0.45, Color::hex(0x0e0204));
@@ -1175,9 +1812,11 @@ impl Game for FpsGame {
                     editor.draw_hud(frame);
                 }
             }
+            self.editor_sounds();
             self.handle_editor_action(ctx, action);
             return;
         }
+        let s = &self.settings;
 
         // --- Monde ---
         for p in self.level.props.iter().filter(|p| p.detail <= s.detail) {
@@ -1223,6 +1862,11 @@ impl Game for FpsGame {
             frame.draw_emissive(self.meshes.eye_body, m, Color::WHITE, 0.05);
             frame.draw_emissive(self.meshes.eye_iris, m, target.color, 0.9);
             frame.point_light(target.position + to_cam * 0.8, target.color, 0.9, 5.0);
+        }
+
+        // Horde : démons, boules de feu, âmes
+        if self.mode == Mode::Horde {
+            self.draw_horde(frame, t);
         }
 
         // Braises qui flottent autour du joueur
@@ -1289,6 +1933,40 @@ impl Game for FpsGame {
         }
 
         // --- Interface ---
+        // Sons d'ouverture / fermeture du menu et clics
+        let open = self.menu.is_open();
+        if open != self.menu_was_open {
+            let s = if open { self.sfx.ui_open.clone() } else { self.sfx.ui_close.clone() };
+            self.sound_ui(s, 0.5);
+            self.menu_was_open = open;
+        }
+        if self.menu.take_clicks() > 0 {
+            let s = self.sfx.ui_click.clone();
+            self.sound_ui(s, 0.55);
+        }
+
+        if let Some(over) = self.horde_over {
+            self.draw_hud(ctx, frame);
+            let restart_key = bind_label(ctx.input(), self.settings.bind(Action::Restart));
+            let (restart, to_menu) = self.menu.draw_horde_over(
+                ctx.input(),
+                frame,
+                over.wave,
+                over.kills,
+                over.score,
+                over.record,
+                (over.best.best_wave, over.best.best_score),
+                &restart_key,
+            );
+            if restart {
+                self.restart();
+                ctx.set_cursor_grab(true);
+            } else if to_menu {
+                self.horde_over = None;
+                self.menu.open();
+            }
+            return;
+        }
         if let Some(results) = self.results {
             self.draw_hud(ctx, frame);
             let restart_key = bind_label(ctx.input(), self.settings.bind(Action::Restart));
@@ -1329,11 +2007,17 @@ impl Game for FpsGame {
             },
             records: &self.challenge_records,
             in_challenge: self.mode == Mode::Challenge,
+            in_horde: self.mode == Mode::Horde,
             challenge_targets,
+            horde_best: (self.horde_records.best_wave, self.horde_records.best_score, self.horde_records.best_kills),
         };
         let result = self.menu.draw(ctx.input(), frame, &mut self.settings, &info);
         if result.changed {
             apply_settings(ctx, &mut self.settings);
+        }
+        if result.start_horde {
+            self.start(Mode::Horde);
+            ctx.set_cursor_grab(true);
         }
         if result.resume {
             self.menu.screen = Screen::Hidden;

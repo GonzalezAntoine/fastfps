@@ -10,6 +10,7 @@
 //! - **input / camera / time / transform / color / noise** : les briques utilitaires.
 
 pub mod app;
+pub mod audio;
 pub mod camera;
 pub mod character;
 pub mod color;
@@ -30,6 +31,7 @@ pub use winit::keyboard::KeyCode;
 /// Tout ce qu'il faut pour écrire un jeu : `use fastfps_engine::prelude::*;`
 pub mod prelude {
     pub use crate::app::{run, Context, EngineConfig, Game};
+    pub use crate::audio::{Audio, Bus, PlayParams, Sound, VoiceId};
     pub use crate::camera::Camera;
     pub use crate::color::Color;
     pub use crate::input::Input;

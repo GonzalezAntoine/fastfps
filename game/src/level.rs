@@ -48,6 +48,8 @@ pub struct Level {
     pub target_bob: f32,
     /// Zones mortelles (lave).
     pub kill_boxes: Vec<Aabb>,
+    /// Points d'apparition des ennemis (mode Horde).
+    pub spawn_points: Vec<Vec3>,
     pub pads: Vec<JumpPad>,
     pub pad_glow: MeshId,
     /// Position des flammes des braseros.
@@ -421,6 +423,15 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
         count += 1;
     }
 
+    // --- Points d'apparition de la Horde : dans les brèches des remparts ---
+    let spawn_points = (0..12)
+        .map(|i| {
+            let a = (i as f32 + 0.5) / 12.0 * TAU;
+            let (x, z) = (a.cos() * 31.0, a.sin() * 31.0);
+            vec3(x, b.ground(x, z) + 0.1, z)
+        })
+        .collect();
+
     // --- Cibles (dont certaines en hauteur, à atteindre en parkour) ---
     let spots = [
         (0.0, -10.0, 2.2),
@@ -449,6 +460,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
         hints: Vec::new(),
         target_bob: 0.45,
         kill_boxes: Vec::new(),
+        spawn_points,
         pads,
         pad_glow,
         braziers,

@@ -463,3 +463,116 @@ pub fn shrine_runes() -> MeshData {
     b.append(&MeshData::cuboid(vec3(2.36, 0.06, 0.04), rune), Mat4::from_translation(vec3(0.0, 2.3, 1.32)));
     b.build()
 }
+
+// =============================================================================
+// Ennemis du mode Horde (ils regardent vers -Z, pieds à l'origine)
+// =============================================================================
+
+/// Rampant : silhouette voûtée, longs bras griffus, cornes d'os.
+pub fn ghoul() -> MeshData {
+    let flesh = c(0x4a1c1e);
+    let dark = c(0x2a1012);
+    let bone = c(pal::BONE);
+    let mut b = MeshBuilder::new();
+    // Jambes
+    for x in [-0.18f32, 0.18] {
+        b.append(&MeshData::cylinder(0.09, 0.7, 5, dark), Mat4::from_translation(vec3(x, 0.0, 0.05)));
+    }
+    // Torse penché en avant
+    b.append(
+        &MeshData::cuboid(vec3(0.62, 0.62, 0.42), flesh).jittered(0.05, 11),
+        Mat4::from_rotation_translation(Quat::from_rotation_x(-0.5), vec3(0.0, 0.98, -0.08)),
+    );
+    // Colonne d'épines
+    for (i, z) in [0.05f32, -0.12, -0.28].into_iter().enumerate() {
+        b.append(
+            &MeshData::cone(0.06, 0.22, 4, bone),
+            Mat4::from_rotation_translation(Quat::from_rotation_x(0.6), vec3(0.0, 1.2 - i as f32 * 0.08, z + 0.2)),
+        );
+    }
+    // Tête et cornes
+    b.append(&MeshData::icosphere(0.22, 0, flesh).jittered(0.04, 12), Mat4::from_translation(vec3(0.0, 1.32, -0.38)));
+    for x in [-1.0f32, 1.0] {
+        b.append(
+            &MeshData::cone(0.06, 0.32, 4, bone),
+            Mat4::from_rotation_translation(Quat::from_rotation_z(-x * 0.7) * Quat::from_rotation_x(0.4), vec3(x * 0.12, 1.45, -0.34)),
+        );
+    }
+    // Bras qui pendent vers l'avant + griffes
+    for x in [-1.0f32, 1.0] {
+        b.append(
+            &MeshData::cylinder(0.07, 0.8, 5, dark),
+            Mat4::from_rotation_translation(Quat::from_rotation_x(-2.6) * Quat::from_rotation_z(x * 0.15), vec3(x * 0.38, 1.15, -0.1)),
+        );
+        for k in [-0.05f32, 0.05] {
+            b.append(
+                &MeshData::cone(0.025, 0.18, 3, bone),
+                Mat4::from_rotation_translation(Quat::from_rotation_x(-2.2), vec3(x * 0.42 + k, 0.5, -0.55)),
+            );
+        }
+    }
+    b.build()
+}
+
+/// Yeux brillants du rampant (dessinés lumineux).
+pub fn ghoul_eyes() -> MeshData {
+    let mut b = MeshBuilder::new();
+    for x in [-0.08f32, 0.08] {
+        b.append(&MeshData::cuboid(vec3(0.07, 0.04, 0.04), c(0xffd040)), Mat4::from_translation(vec3(x, 1.35, -0.58)));
+    }
+    b.build()
+}
+
+/// Brute : massive, cuirassée de fer rouillé, énormes poings.
+pub fn brute() -> MeshData {
+    let flesh = c(0x3a1a1a);
+    let iron = c(pal::RUST);
+    let dark = c(0x24100f);
+    let bone = c(pal::BONE);
+    let mut b = MeshBuilder::new();
+    for x in [-0.35f32, 0.35] {
+        b.append(&MeshData::cylinder(0.22, 1.1, 6, dark), Mat4::from_translation(vec3(x, 0.0, 0.0)));
+    }
+    b.append(&MeshData::cuboid(vec3(1.4, 1.2, 0.95), flesh).jittered(0.08, 21), Mat4::from_translation(vec3(0.0, 1.65, 0.0)));
+    b.append(&MeshData::cuboid(vec3(1.5, 0.5, 1.05), iron).jittered(0.05, 22), Mat4::from_translation(vec3(0.0, 1.25, 0.0)));
+    // Épaulières à pointes
+    for x in [-1.0f32, 1.0] {
+        b.append(&MeshData::cuboid(vec3(0.55, 0.35, 0.7), iron), Mat4::from_translation(vec3(x * 0.85, 2.2, 0.0)));
+        b.append(&MeshData::cone(0.12, 0.45, 4, bone), Mat4::from_translation(vec3(x * 0.95, 2.35, 0.0)));
+        // Bras et poing
+        b.append(
+            &MeshData::cylinder(0.2, 1.1, 6, flesh),
+            Mat4::from_rotation_translation(Quat::from_rotation_x(std::f32::consts::PI) * Quat::from_rotation_z(-x * 0.12), vec3(x * 0.95, 2.1, -0.05)),
+        );
+        b.append(&MeshData::cuboid(vec3(0.42, 0.42, 0.42), dark).jittered(0.05, 23), Mat4::from_translation(vec3(x * 1.05, 0.85, -0.15)));
+    }
+    // Tête basse et grandes cornes
+    b.append(&MeshData::icosphere(0.32, 0, flesh).jittered(0.05, 24), Mat4::from_translation(vec3(0.0, 2.35, -0.35)));
+    for x in [-1.0f32, 1.0] {
+        b.append(
+            &MeshData::cone(0.1, 0.7, 5, bone),
+            Mat4::from_rotation_translation(Quat::from_rotation_z(-x * 1.1) * Quat::from_rotation_x(-0.3), vec3(x * 0.25, 2.5, -0.35)),
+        );
+    }
+    b.build()
+}
+
+pub fn brute_eyes() -> MeshData {
+    let mut b = MeshBuilder::new();
+    for x in [-0.12f32, 0.12] {
+        b.append(&MeshData::cuboid(vec3(0.1, 0.05, 0.05), c(0xff5a1f)), Mat4::from_translation(vec3(x, 2.4, -0.64)));
+    }
+    b.build()
+}
+
+/// Âme qui soigne (orbe + couronne de pointes).
+pub fn soul_orb() -> MeshData {
+    let mut b = MeshBuilder::new();
+    b.append(&MeshData::icosphere(0.25, 1, Color::WHITE), Mat4::IDENTITY);
+    for i in 0..6 {
+        let a = i as f32 / 6.0 * std::f32::consts::TAU;
+        let dir = vec3(a.cos(), 0.0, a.sin());
+        b.append(&MeshData::cone(0.05, 0.25, 3, Color::WHITE), Mat4::from_rotation_translation(Quat::from_rotation_arc(Vec3::Y, dir), dir * 0.22));
+    }
+    b.build()
+}

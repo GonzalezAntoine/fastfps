@@ -23,6 +23,7 @@ pub struct Input {
     cursor_position: Vec2,
     key_labels: HashMap<KeyCode, String>,
     pub(crate) cursor_grabbed: bool,
+    pub(crate) focused: bool,
 }
 
 /// Disposition AZERTY active ? (Windows : on lit la langue du clavier.)
@@ -46,7 +47,7 @@ fn is_azerty() -> bool {
 impl Input {
     /// Crée l'état d'entrée en pré-remplissant les noms de touches de la disposition AZERTY.
     pub(crate) fn new() -> Self {
-        let mut input = Self::default();
+        let mut input = Self { focused: true, ..Self::default() };
         if is_azerty() {
             let azerty = [
                 (KeyCode::KeyQ, "A"),
@@ -120,6 +121,11 @@ impl Input {
 
     pub fn cursor_grabbed(&self) -> bool {
         self.cursor_grabbed
+    }
+
+    /// La fenêtre du jeu a-t-elle le focus ?
+    pub fn window_focused(&self) -> bool {
+        self.focused
     }
 
     /// Touches enfoncées pendant cette image (pour l'assignation des touches).

@@ -18,6 +18,7 @@ pub enum Screen {
     Settings,
     Records,
     Maps,
+    Credits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,13 +27,15 @@ enum Tab {
     Keys,
     Graphics,
     Performance,
+    Sound,
 }
 
-const TABS: [(Tab, &str); 4] = [
+const TABS: [(Tab, &str); 5] = [
     (Tab::Controls, "Souris"),
     (Tab::Keys, "Touches"),
     (Tab::Graphics, "Graphismes"),
     (Tab::Performance, "Performances"),
+    (Tab::Sound, "Son"),
 ];
 
 #[derive(Default)]
@@ -43,6 +46,7 @@ pub struct MenuResult {
     pub changed: bool,
     pub start_arena: bool,
     pub start_challenge: bool,
+    pub start_horde: bool,
     /// Jouer cette carte perso (nom de fichier).
     pub play_map: Option<String>,
     /// Ouvrir l'éditeur : `Some(None)` = nouvelle carte.
@@ -54,7 +58,10 @@ pub struct MenuInfo<'a> {
     pub perf: PerfInfo,
     pub records: &'a Records,
     pub in_challenge: bool,
+    pub in_horde: bool,
     pub challenge_targets: usize,
+    /// Records de la Horde : (vague, score, ennemis tués).
+    pub horde_best: (u32, u32, u32),
 }
 
 pub struct Menu {
@@ -100,6 +107,11 @@ impl Menu {
         self.capturing = None;
     }
 
+    /// Clics sur des boutons depuis le dernier appel (pour le son).
+    pub fn take_clicks(&mut self) -> u32 {
+        self.ui.take_clicks()
+    }
+
     /// Ouvre l'écran « Mes cartes ».
     pub fn open_maps(&mut self) {
         self.maps = custom::list();
@@ -123,7 +135,7 @@ impl Menu {
                 settings.save();
                 self.screen = Screen::Main;
             }
-            Screen::Records | Screen::Maps => self.screen = Screen::Main,
+            Screen::Records | Screen::Maps | Screen::Credits => self.screen = Screen::Main,
             Screen::Main if self.started => result.resume = true,
             _ => {}
         }
@@ -190,6 +202,49 @@ impl Menu {
         (restart, menu)
     }
 
+    /// Écran de fin de partie de la Horde. Renvoie (recommencer, retour au menu).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_horde_over(
+        &mut self,
+        input: &Input,
+        frame: &mut Frame,
+        wave: u32,
+        kills: u32,
+        score: u32,
+        record: bool,
+        best: (u32, u32),
+        restart_label: &str,
+    ) -> (bool, bool) {
+        let mut ui = Ui::new(&mut self.ui, input, frame);
+        ui.theme = theme();
+        let screen = ui.screen();
+        ui.rect(Rect::new(0.0, 0.0, screen.x, screen.y), Color::hex(0x200000).with_alpha(0.65));
+        let panel = Rect::centered(screen * 0.5, ui.px(600.0), ui.px(440.0));
+        ui.panel(panel);
+        let pad = ui.px(28.0);
+        let inner = Rect::new(panel.x + pad, panel.y + pad, panel.w - 2.0 * pad, panel.h - 2.0 * pad);
+        let line = |y: f32, h: f32| Rect::new(inner.x, y, inner.w, h);
+        let mut y = inner.y;
+        ui.label(line(y, ui.px(40.0)), "Tu es tombe", ui.font(6.0), ui.theme.accent, Align::Center);
+        y += ui.px(70.0);
+        ui.label(line(y, ui.px(30.0)), &format!("Vague {wave}"), ui.font(5.0), ui.theme.text, Align::Center);
+        y += ui.px(56.0);
+        let stats = format!("{kills} demons abattus    score {score}");
+        ui.label(line(y, ui.px(22.0)), &stats, ui.font(2.0), ui.theme.text, Align::Center);
+        y += ui.px(34.0);
+        if record {
+            ui.label(line(y, ui.px(24.0)), "NOUVEAU RECORD !", ui.font(3.0), Color::hex(0xffc94a), Align::Center);
+        } else {
+            let text = format!("Record : vague {}  ({} pts)", best.0, best.1);
+            ui.label(line(y, ui.px(24.0)), &text, ui.font(2.0), ui.theme.text_dim, Align::Center);
+        }
+        let bw = (inner.w - ui.px(16.0)) * 0.5;
+        let by = inner.y + inner.h - ui.px(46.0);
+        let restart = ui.button(Rect::new(inner.x, by, bw, ui.px(46.0)), &format!("Recommencer ({restart_label})"));
+        let menu = ui.button(Rect::new(inner.x + bw + ui.px(16.0), by, bw, ui.px(46.0)), "Menu principal");
+        (restart, menu)
+    }
+
     pub fn draw(&mut self, input: &Input, frame: &mut Frame, settings: &mut Settings, info: &MenuInfo) -> MenuResult {
         let perf = &info.perf;
         let mut result = MenuResult::default();
@@ -221,10 +276,12 @@ impl Menu {
 
         match self.screen {
             Screen::Hidden => {}
-            Screen::Main => match draw_main(&mut ui, self.started, info.in_challenge, input, settings) {
+            Screen::Main => match draw_main(&mut ui, self.started, info, input, settings) {
                 Some(MainChoice::Resume) => result.resume = true,
                 Some(MainChoice::Challenge) => result.start_challenge = true,
                 Some(MainChoice::Arena) => result.start_arena = true,
+                Some(MainChoice::Horde) => result.start_horde = true,
+                Some(MainChoice::Credits) => self.screen = Screen::Credits,
                 Some(MainChoice::Records) => self.screen = Screen::Records,
                 Some(MainChoice::Maps) => {
                     self.maps = custom::list();
@@ -255,8 +312,13 @@ impl Menu {
                 self.maps = maps;
                 self.confirm_delete = confirm;
             }
+            Screen::Credits => {
+                if draw_credits(&mut ui) {
+                    self.screen = Screen::Main;
+                }
+            }
             Screen::Records => {
-                if draw_records(&mut ui, info.records, info.challenge_targets) {
+                if draw_records(&mut ui, info.records, info.challenge_targets, info.horde_best) {
                     self.screen = Screen::Main;
                 }
             }
@@ -282,34 +344,39 @@ impl Menu {
 enum MainChoice {
     Resume,
     Challenge,
+    Horde,
     Arena,
     Records,
     Maps,
     Settings,
+    Credits,
     Quit,
 }
 
-fn draw_main(ui: &mut Ui, started: bool, in_challenge: bool, input: &Input, settings: &Settings) -> Option<MainChoice> {
+fn draw_main(ui: &mut Ui, started: bool, info: &MenuInfo, input: &Input, settings: &Settings) -> Option<MainChoice> {
     let x = ui.px(90.0);
-    let mut y = ui.px(110.0);
+    let mut y = ui.px(70.0);
     let title = ui.font(9.0);
     ui.frame.text_shadowed(x, y, title, ui.theme.accent, "FastFPS");
     y += Frame::text_height(title) + ui.px(14.0);
     let sub = ui.font(2.0);
     ui.frame.text_shadowed(x + ui.px(4.0), y, sub, ui.theme.text, "Sous l'eclipse");
-    y += ui.px(46.0);
+    y += ui.px(40.0);
 
-    let (w, h, gap) = (ui.px(320.0), ui.px(44.0), ui.px(10.0));
+    let (w, h, gap) = (ui.px(320.0), ui.px(40.0), ui.px(8.0));
     let mut buttons: Vec<(MainChoice, &str)> = Vec::new();
     if started {
         buttons.push((MainChoice::Resume, "Reprendre"));
     }
-    let challenge_label = if started && in_challenge { "Recommencer le defi" } else { "Defi : Le Calvaire" };
+    let challenge_label = if started && info.in_challenge { "Recommencer le defi" } else { "Defi : Le Calvaire" };
     buttons.push((MainChoice::Challenge, challenge_label));
+    let horde_label = if started && info.in_horde { "Recommencer la Horde" } else { "Horde (survie)" };
+    buttons.push((MainChoice::Horde, horde_label));
     buttons.push((MainChoice::Arena, "Arene libre"));
     buttons.push((MainChoice::Maps, "Mes cartes (editeur)"));
     buttons.push((MainChoice::Records, "Records"));
     buttons.push((MainChoice::Settings, "Parametres"));
+    buttons.push((MainChoice::Credits, "Credits"));
     buttons.push((MainChoice::Quit, "Quitter"));
     let mut choice = None;
     for (c, label) in buttons {
@@ -350,6 +417,34 @@ fn draw_main(ui: &mut Ui, started: bool, in_challenge: bool, input: &Input, sett
     ui.panel(Rect::new(hx, hy, box_w, box_h));
     ui.text(hx + pad, hy + pad, size, ui.theme.text, &help);
     choice
+}
+
+/// Crédits. Renvoie `true` pour revenir au menu.
+fn draw_credits(ui: &mut Ui) -> bool {
+    let screen = ui.screen();
+    let panel = Rect::centered(screen * 0.5, ui.px(760.0).min(screen.x - 20.0), ui.px(560.0).min(screen.y - 20.0));
+    ui.panel(panel);
+    let pad = ui.px(28.0);
+    let title = ui.font(4.0);
+    ui.text(panel.x + pad, panel.y + pad, title, ui.theme.text, "Credits");
+    let size = ui.font(2.0);
+    let lines: [(&str, &str); 6] = [
+        ("FastFPS - Sous l'eclipse", "Jeu et moteur ecrits en Rust, tout est genere par code."),
+        ("Bruitages", "Kenney.nl - packs Sci-fi, Interface et RPG (CC0)."),
+        ("Ambiance sonore", "Generee par le jeu (drone, vent, grondements)."),
+        ("Rendu et fenetre", "wgpu, winit, glam (licences MIT / Apache 2.0)."),
+        ("Son", "cpal et lewton (licences Apache 2.0 / MIT)."),
+        ("Police", "Police pixel 5x7 dessinee pour le jeu."),
+    ];
+    let mut y = panel.y + pad + Frame::text_height(title) + ui.px(30.0);
+    for (head, body) in lines {
+        ui.text(panel.x + pad, y, size, ui.theme.accent, head);
+        y += ui.px(20.0);
+        ui.text(panel.x + pad, y, size, ui.theme.text, body);
+        y += ui.px(34.0);
+    }
+    let (bw, fh) = (ui.px(220.0), ui.px(46.0));
+    ui.button(Rect::new(panel.x + panel.w - pad - bw, panel.y + panel.h - pad - fh, bw, fh), "Retour")
 }
 
 enum MapChoice {
@@ -424,7 +519,7 @@ fn draw_maps(ui: &mut Ui, maps: &[MapInfo], confirm: &mut Option<String>) -> Opt
 }
 
 /// Écran des records. Renvoie `true` pour revenir au menu.
-fn draw_records(ui: &mut Ui, records: &Records, targets: usize) -> bool {
+fn draw_records(ui: &mut Ui, records: &Records, targets: usize, horde: (u32, u32, u32)) -> bool {
     let screen = ui.screen();
     let panel = Rect::centered(screen * 0.5, ui.px(900.0).min(screen.x - 20.0), ui.px(620.0).min(screen.y - 20.0));
     ui.panel(panel);
@@ -467,6 +562,17 @@ fn draw_records(ui: &mut Ui, records: &Records, targets: usize) -> bool {
         let y = top + line_h * (records.pb_splits.len() as f32 + 2.5);
         ui.text(rx, y, size, Color::hex(0xffc94a), &format!("Temps ideal (meilleurs segments) : {}", format_time(sob)));
     }
+
+    // Records de la Horde (en bas)
+    let hy = panel.y + panel.h - pad - ui.px(46.0) - ui.px(40.0);
+    let sep = ui.px(1.0).max(1.0);
+    ui.rect(Rect::new(panel.x + pad, hy - ui.px(12.0), panel.w - 2.0 * pad, sep), ui.theme.border);
+    let horde_text = if horde.0 == 0 {
+        "Horde : pas encore de partie.".to_string()
+    } else {
+        format!("Horde : vague {}   score {}   {} demons abattus", horde.0, horde.1, horde.2)
+    };
+    ui.text(panel.x + pad, hy, size, ui.theme.accent, &horde_text);
 
     let bw = ui.px(220.0);
     let fh = ui.px(46.0);
@@ -656,6 +762,26 @@ fn draw_settings(
                 ui.text(l.x, l.y, label_size, ui.theme.text_dim, "La VSync limite les FPS a la frequence de l'ecran.");
             }
         }
+        Tab::Sound => {
+            let volumes: [(&str, u64, &mut f32); 4] = [
+                ("Volume general", 11, &mut s.vol_master),
+                ("Effets (arme, pas...)", 12, &mut s.vol_effects),
+                ("Ambiance de l'eclipse", 13, &mut s.vol_ambience),
+                ("Interface (menus)", 14, &mut s.vol_ui),
+            ];
+            for (i, (name, id, value)) in volumes.into_iter().enumerate() {
+                let (l, r) = row(i);
+                label!(l, name);
+                let text = format!("{:.0}%", *value * 100.0);
+                changed |= ui.slider(id, r, value, 0.0, 1.0, 0.05, &text);
+            }
+            let (l, r) = row(4);
+            label!(l, "Couper le son hors de la fenetre");
+            changed |= ui.toggle(r, &mut s.mute_unfocused);
+            let (l, _) = row(6);
+            let credit = "Bruitages : Kenney (www.kenney.nl), licence CC0.\nAmbiance generee par le jeu.";
+            ui.text(l.x, l.y, label_size, ui.theme.text_dim, credit);
+        }
     }
 
     // Pied de page
@@ -689,6 +815,13 @@ fn draw_settings(
                 s.fps_limit = d.fps_limit;
                 s.show_fps = d.show_fps;
                 s.show_speed = d.show_speed;
+            }
+            Tab::Sound => {
+                s.vol_master = d.vol_master;
+                s.vol_effects = d.vol_effects;
+                s.vol_ambience = d.vol_ambience;
+                s.vol_ui = d.vol_ui;
+                s.mute_unfocused = d.mute_unfocused;
             }
         }
         changed = true;

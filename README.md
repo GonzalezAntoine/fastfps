@@ -3,7 +3,7 @@
 Un petit moteur de jeu en Rust pensé pour les **FPS en low-poly**, avec une démo jouable.
 
 - `engine/` : le moteur (`fastfps-engine`) — wgpu + winit + glam
-- `game/` : la démo (`fastfps`), une arène avec des cibles à abattre
+- `game/` : le jeu (`fastfps`) : arène, défi chronométré, mode Horde, éditeur de cartes
 
 ## Prérequis (Windows)
 
@@ -69,6 +69,22 @@ Univers dark fantasy original : une cour de château en ruine sous un soleil noi
 - **Arme** : canon à main à double canon, runes rougeoyantes, tenu par un gantelet d'armure.
 - **Cibles** : yeux démoniaques qui suivent le joueur du regard.
 - Braises flottantes (selon « Détails du décor »), vignette rouge sombre, menus noir / os / sang.
+
+## Mode Horde (survie)
+
+Menu **Horde (survie)** : l'arène est envahie par vagues de démons qui surgissent des brèches
+des remparts. Chaque vague est plus nombreuse ; entre deux vagues, quelques secondes de répit.
+
+| Démon | Comportement |
+|---|---|
+| Goule | rapide, fonce sur le joueur et griffe au contact |
+| Œil volant (dès la vague 2) | garde ses distances et crache des boules de feu |
+| Brute (dès la vague 3) | lente et résistante, frappe fort et projette le joueur |
+
+- **100 points de vie** ; les démons abattus lâchent parfois une **âme** qui soigne.
+  Tomber hors de l'arène coûte 25 PV.
+- Score (points du démon × numéro de vague), records de vague / score / démons tués (`horde.cfg`).
+- **R** pour recommencer, écran de fin avec les records.
 
 ## Défi chronométré : « Le Calvaire »
 
@@ -148,7 +164,20 @@ Menu **Paramètres** (sauvegardé dans `settings.cfg`) :
 - **Graphismes** : champ de vision, anti-aliasing (MSAA), distance d'affichage, détails du décor
   (herbe, nuages), plein écran, arme, balancement de la vue, FOV dynamique, inclinaison en wall run ;
 - **Performances** : VSync, limite d'images par seconde, affichage des FPS et de la vitesse,
-  statistiques de rendu en direct.
+  statistiques de rendu en direct ;
+- **Son** : volume général, effets, ambiance, interface, et coupure du son quand la fenêtre
+  n'a pas le focus.
+
+## Son
+
+Bruitages (tir, impacts, pas, glissade, dash, flash, démons, menus…) spatialisés en 3D :
+un son à gauche s'entend à gauche et s'atténue avec la distance. L'ambiance de l'éclipse
+(drone grave, vent, grondements) est générée par le jeu au démarrage, en boucle.
+
+Les bruitages viennent des packs **Kenney** (Sci-fi Sounds, Interface Sounds, RPG Audio —
+[kenney.nl](https://www.kenney.nl), licence **CC0**, domaine public). Ils sont dans
+`game/assets/sounds/` et intégrés dans l'exécutable : rien à livrer à côté.
+Menu **Crédits** : la liste complète (wgpu / winit / glam, cpal / lewton, Kenney).
 
 ## Ce que fait le moteur
 
@@ -179,7 +208,11 @@ Menu **Paramètres** (sauvegardé dans `settings.cfg`) :
 - `CharacterController` (`character.rs`) : capsule, accélération et friction façon Quake,
   sprint, saut avec *coyote time*, double saut, accroupi, glissade, wall run, wall jump,
   escalade de rebords, dash, blink ; pentes praticables, collage au sol en descente.
-  16 tests automatiques : `cargo test -p fastfps-engine`.
+  Tests automatiques : `cargo test -p fastfps-engine`.
+
+**Audio** (`audio.rs`) — sortie via cpal, décodage OGG Vorbis (lewton), mixeur 64 voix
+avec rééchantillonnage, hauteur variable, boucles, sons positionnés en 3D (panoramique +
+atténuation), trois bus de volume (effets, ambiance, interface), limiteur doux.
 
 **Utilitaires** — `Input` (clavier/souris, capture du curseur), `Camera` FPS, `Transform`,
 `Color` (saisie en hex sRGB), `noise` (bruit fractal, RNG déterministe).
@@ -211,5 +244,12 @@ fn main() {
 
 ## Pistes pour la suite
 
-Ombres (shadow map du soleil), texte à l'écran, sons (`kira` ou `rodio`), chargement de
-modèles `.glb` (Blender → glTF), ennemis avec IA simple, escaliers (step-up), éditeur de niveau.
+Ombres (shadow map du soleil), chargement de modèles `.glb` (Blender → glTF), escaliers
+(step-up), musique, nouvelles armes, support manette.
+
+## Captures automatiques (développement)
+
+`FASTFPS_SCREENSHOT=chemin.bmp` lance le jeu en fenêtre, prend une capture puis quitte.
+`FASTFPS_VIEW` choisit l'écran (`menu`, `settings:N`, `game`, `challenge`, `records`, `results`,
+`maps`, `credits`, `editor`, `horde`, `horde:show`, `horde:over`…) et `FASTFPS_SHOT_AT`
+le moment de la capture en secondes (2,5 par défaut).

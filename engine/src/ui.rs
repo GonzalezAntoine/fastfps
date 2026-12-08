@@ -89,6 +89,14 @@ impl Default for Theme {
 #[derive(Default, Debug)]
 pub struct UiState {
     active: Option<u64>,
+    clicks: u32,
+}
+
+impl UiState {
+    /// Nombre de clics sur des widgets depuis le dernier appel (pour jouer un son).
+    pub fn take_clicks(&mut self) -> u32 {
+        std::mem::take(&mut self.clicks)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,8 +146,12 @@ impl<'a> Ui<'a> {
         r.contains(self.mouse())
     }
 
-    pub fn clicked(&self, r: Rect) -> bool {
-        self.hovered(r) && self.input.mouse_pressed(MouseButton::Left)
+    pub fn clicked(&mut self, r: Rect) -> bool {
+        let c = self.hovered(r) && self.input.mouse_pressed(MouseButton::Left);
+        if c {
+            self.state.clicks += 1;
+        }
+        c
     }
 
     // ---- Dessin -----------------------------------------------------------------
@@ -262,6 +274,7 @@ impl<'a> Ui<'a> {
         let hovered = self.hovered(track_area);
         if hovered && self.input.mouse_pressed(MouseButton::Left) {
             self.state.active = Some(id);
+            self.state.clicks += 1;
         }
         let active = self.state.active == Some(id);
 

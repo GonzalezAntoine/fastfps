@@ -1,7 +1,10 @@
 //! Rendu : [`Frame`] est la liste de ce que le jeu veut afficher pour une image,
 //! le `Renderer` (interne) la transforme en appels GPU.
 
+mod capture;
+mod detail;
 pub mod font;
+mod post;
 mod renderer;
 
 pub(crate) use renderer::Renderer;
@@ -48,6 +51,12 @@ pub struct Environment {
     pub sky_swirl: f32,
     pub cloud_color: Color,
 
+    /// Brume épaisse et colorée sous une altitude (vapeurs de lave).
+    pub haze_color: Color,
+    pub haze_top: f32,
+    /// 0 = pas de brume.
+    pub haze_density: f32,
+
     /// Étalonnage final : saturation (1 = neutre), contraste (1 = neutre), exposition.
     pub saturation: f32,
     pub contrast: f32,
@@ -70,11 +79,48 @@ impl Default for Environment {
             sun_size: 0.04,
             sky_swirl: 0.0,
             cloud_color: Color::WHITE,
+            haze_color: Color::BLACK,
+            haze_top: 0.0,
+            haze_density: 0.0,
             saturation: 1.0,
             contrast: 1.0,
             exposure: 1.0,
         }
     }
+}
+
+/// Qualité du rendu : chaque effet peut être coupé pour gagner des images par seconde.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quality {
+    /// Ombres portées : 0 = aucune, 1 = basses, 2 = moyennes, 3 = hautes.
+    pub shadows: u32,
+    /// Assombrit les coins et les contacts.
+    pub ambient_occlusion: bool,
+    /// Halo des surfaces lumineuses.
+    pub bloom: bool,
+    /// Rayons autour du soleil (demande `bloom`).
+    pub god_rays: bool,
+    /// Relief et usure des matières.
+    pub textures: bool,
+    /// Taille de l'image 3D par rapport à la fenêtre (0.5 à 1). L'interface reste nette.
+    pub render_scale: f32,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Self { shadows: 2, ambient_occlusion: true, bloom: true, god_rays: true, textures: true, render_scale: 1.0 }
+    }
+}
+
+/// Objet immobile du décor, voir `Context::set_static_scene`.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticProp {
+    pub mesh: MeshId,
+    pub transform: Mat4,
+    pub tint: Color,
+    pub emissive: f32,
+    /// Dessiné seulement si `Frame::draw_static_scene` demande au moins ce niveau.
+    pub detail: u8,
 }
 
 /// Lumière ponctuelle (feu, lave, flash du canon…).
@@ -115,6 +161,7 @@ pub struct Frame {
     pub environment: Environment,
     /// Champ de vision vertical (radians) utilisé pour l'arme en main.
     pub viewmodel_fov_y: f32,
+    pub(crate) static_detail: Option<u8>,
     pub(crate) draws: Vec<DrawCmd>,
     pub(crate) viewmodel_draws: Vec<DrawCmd>,
     pub(crate) lines: Vec<LineVertex>,
@@ -130,6 +177,7 @@ impl Frame {
             camera: Camera::default(),
             environment: Environment::default(),
             viewmodel_fov_y: 75f32.to_radians(),
+            static_detail: None,
             draws: Vec::new(),
             viewmodel_draws: Vec::new(),
             lines: Vec::new(),
@@ -142,6 +190,7 @@ impl Frame {
 
     /// Vide les listes (la caméra et l'environnement sont conservés).
     pub(crate) fn begin(&mut self, screen_size: Vec2, time: f32) {
+        self.static_detail = None;
         self.draws.clear();
         self.viewmodel_draws.clear();
         self.lines.clear();
@@ -190,6 +239,11 @@ impl Frame {
     /// Dessine un mesh. `tint` multiplie les couleurs des sommets.
     pub fn draw(&mut self, mesh: MeshId, transform: impl Into<Mat4>, tint: Color) {
         self.draw_emissive(mesh, transform, tint, 0.0);
+    }
+
+    /// Affiche le décor fixe, jusqu'au niveau de détail `detail`.
+    pub fn draw_static_scene(&mut self, detail: u8) {
+        self.static_detail = Some(detail);
     }
 
     /// Dessine un mesh partiellement « lumineux » (`emissive` de 0 à 1).
@@ -319,4 +373,6 @@ pub struct RenderStats {
     pub instances: u32,
     pub triangles: u64,
     pub culled: u32,
+    /// Temps processeur de l'image précédente (jeu + rendu, sans l'attente de l'écran), en ms.
+    pub cpu_ms: f32,
 }

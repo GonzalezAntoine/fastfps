@@ -114,6 +114,11 @@ pub const VIEW_DISTANCES: [(&str, f32, f32); 4] = [
 
 pub const DETAIL_LEVELS: [&str; 3] = ["Bas", "Moyen", "Haut"];
 
+pub const SHADOW_LEVELS: [&str; 4] = ["Desactivees", "Basses", "Moyennes", "Hautes"];
+
+/// Réglages graphiques groupés ; le dernier nom s'affiche quand aucun groupe ne correspond.
+pub const PRESETS: [&str; 5] = ["Bas", "Moyen", "Haut", "Ultra", "Personnalise"];
+
 /// Version du fichier de réglages (pour migrer les anciens).
 const SETTINGS_VERSION: usize = 2;
 
@@ -131,6 +136,13 @@ pub struct Settings {
     pub fullscreen: bool,
     pub view_distance: usize,
     pub detail: usize,
+    pub shadows: usize,
+    /// Occlusion ambiante.
+    pub ambient_occlusion: bool,
+    /// Halo et rayons de lumière.
+    pub bloom: bool,
+    /// Taille de l'image 3D par rapport à l'écran.
+    pub render_scale: f32,
     pub show_fps: bool,
     pub show_speed: bool,
     pub show_weapon: bool,
@@ -141,6 +153,8 @@ pub struct Settings {
     pub crosshair_color: usize,
     /// Astuces affichées pendant le défi.
     pub show_hints: bool,
+    /// Rejouer la meilleure course à côté du joueur.
+    pub show_ghost: bool,
     // Son (0..1)
     pub vol_master: f32,
     pub vol_effects: f32,
@@ -163,6 +177,10 @@ impl Default for Settings {
             fullscreen: true,
             view_distance: 2,
             detail: 2,
+            shadows: 2,
+            ambient_occlusion: true,
+            bloom: true,
+            render_scale: 1.0,
             show_fps: true,
             show_speed: true,
             show_weapon: true,
@@ -172,6 +190,7 @@ impl Default for Settings {
             crosshair_size: 1.0,
             crosshair_color: 0,
             show_hints: true,
+            show_ghost: true,
             vol_master: 0.8,
             vol_effects: 1.0,
             vol_ambience: 0.6,
@@ -235,44 +254,9 @@ impl Settings {
         let Ok(text) = text else { return s };
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
-            let (key, value) = (key.trim(), value.trim());
-            let f = || value.parse::<f32>().ok();
-            let u = || value.parse::<usize>().ok();
-            let b = || value.parse::<bool>().ok();
-            match key {
-                "sensitivity" => s.sensitivity = f().unwrap_or(s.sensitivity).clamp(0.05, 10.0),
-                "invert_y" => s.invert_y = b().unwrap_or(s.invert_y),
-                "fov" => s.fov = f().unwrap_or(s.fov).clamp(60.0, 120.0),
-                "msaa" => s.msaa = u().map_or(s.msaa, |v| v as u32),
-                "vsync" => s.vsync = b().unwrap_or(s.vsync),
-                "fps_limit" => s.fps_limit = u().map_or(s.fps_limit, |v| v as u32),
-                "fullscreen" => s.fullscreen = b().unwrap_or(s.fullscreen),
-                "version" => version = u().unwrap_or(1),
-                "view_distance" => s.view_distance = u().unwrap_or(s.view_distance).min(VIEW_DISTANCES.len() - 1),
-                "detail" => s.detail = u().unwrap_or(s.detail).min(DETAIL_LEVELS.len() - 1),
-                "show_fps" => s.show_fps = b().unwrap_or(s.show_fps),
-                "show_speed" => s.show_speed = b().unwrap_or(s.show_speed),
-                "show_weapon" => s.show_weapon = b().unwrap_or(s.show_weapon),
-                "head_bob" => s.head_bob = b().unwrap_or(s.head_bob),
-                "dynamic_fov" => s.dynamic_fov = b().unwrap_or(s.dynamic_fov),
-                "camera_tilt" => s.camera_tilt = b().unwrap_or(s.camera_tilt),
-                "show_hints" => s.show_hints = b().unwrap_or(s.show_hints),
-                "vol_master" => s.vol_master = f().unwrap_or(s.vol_master).clamp(0.0, 1.0),
-                "vol_effects" => s.vol_effects = f().unwrap_or(s.vol_effects).clamp(0.0, 1.0),
-                "vol_ambience" => s.vol_ambience = f().unwrap_or(s.vol_ambience).clamp(0.0, 1.0),
-                "vol_ui" => s.vol_ui = f().unwrap_or(s.vol_ui).clamp(0.0, 1.0),
-                "mute_unfocused" => s.mute_unfocused = b().unwrap_or(s.mute_unfocused),
-                "crosshair_size" => s.crosshair_size = f().unwrap_or(s.crosshair_size).clamp(0.5, 3.0),
-                "crosshair_color" => s.crosshair_color = u().unwrap_or(0).min(CROSSHAIR_COLORS.len() - 1),
-                k if k.starts_with("bind.") => {
-                    let name = &k[5..];
-                    if let (Some(a), Some(bind)) =
-                        (Action::ALL.iter().find(|a| a.config_key() == name), parse_bind(value))
-                    {
-                        s.binds[a.index()] = bind;
-                    }
-                }
-                _ => {}
+            match (key.trim(), value.trim()) {
+                ("version", v) => version = v.parse().unwrap_or(1),
+                (key, value) => s.set(key, value),
             }
         }
         // Les réglages des versions précédentes enregistraient le mode fenêtré par défaut :
@@ -281,6 +265,99 @@ impl Settings {
             s.fullscreen = true;
         }
         s
+    }
+
+    /// Change un réglage d'après son nom dans le fichier (une valeur invalide est ignorée).
+    pub fn set(&mut self, key: &str, value: &str) {
+        let f = || value.parse::<f32>().ok();
+        let u = || value.parse::<usize>().ok();
+        let b = || value.parse::<bool>().ok();
+        match key {
+            "sensitivity" => self.sensitivity = f().unwrap_or(self.sensitivity).clamp(0.05, 10.0),
+            "invert_y" => self.invert_y = b().unwrap_or(self.invert_y),
+            "fov" => self.fov = f().unwrap_or(self.fov).clamp(60.0, 120.0),
+            "msaa" => self.msaa = u().map_or(self.msaa, |v| v as u32),
+            "vsync" => self.vsync = b().unwrap_or(self.vsync),
+            "fps_limit" => self.fps_limit = u().map_or(self.fps_limit, |v| v as u32),
+            "fullscreen" => self.fullscreen = b().unwrap_or(self.fullscreen),
+            "view_distance" => self.view_distance = u().unwrap_or(self.view_distance).min(VIEW_DISTANCES.len() - 1),
+            "detail" => self.detail = u().unwrap_or(self.detail).min(DETAIL_LEVELS.len() - 1),
+            "shadows" => self.shadows = u().unwrap_or(self.shadows).min(SHADOW_LEVELS.len() - 1),
+            "ambient_occlusion" => self.ambient_occlusion = b().unwrap_or(self.ambient_occlusion),
+            "bloom" => self.bloom = b().unwrap_or(self.bloom),
+            "render_scale" => self.render_scale = f().unwrap_or(self.render_scale).clamp(0.5, 1.0),
+            "show_fps" => self.show_fps = b().unwrap_or(self.show_fps),
+            "show_speed" => self.show_speed = b().unwrap_or(self.show_speed),
+            "show_weapon" => self.show_weapon = b().unwrap_or(self.show_weapon),
+            "head_bob" => self.head_bob = b().unwrap_or(self.head_bob),
+            "dynamic_fov" => self.dynamic_fov = b().unwrap_or(self.dynamic_fov),
+            "camera_tilt" => self.camera_tilt = b().unwrap_or(self.camera_tilt),
+            "show_hints" => self.show_hints = b().unwrap_or(self.show_hints),
+            "show_ghost" => self.show_ghost = b().unwrap_or(self.show_ghost),
+            "vol_master" => self.vol_master = f().unwrap_or(self.vol_master).clamp(0.0, 1.0),
+            "vol_effects" => self.vol_effects = f().unwrap_or(self.vol_effects).clamp(0.0, 1.0),
+            "vol_ambience" => self.vol_ambience = f().unwrap_or(self.vol_ambience).clamp(0.0, 1.0),
+            "vol_ui" => self.vol_ui = f().unwrap_or(self.vol_ui).clamp(0.0, 1.0),
+            "mute_unfocused" => self.mute_unfocused = b().unwrap_or(self.mute_unfocused),
+            "crosshair_size" => self.crosshair_size = f().unwrap_or(self.crosshair_size).clamp(0.5, 3.0),
+            "crosshair_color" => self.crosshair_color = u().unwrap_or(0).min(CROSSHAIR_COLORS.len() - 1),
+            k if k.starts_with("bind.") => {
+                let name = &k[5..];
+                if let (Some(a), Some(bind)) =
+                    (Action::ALL.iter().find(|a| a.config_key() == name), parse_bind(value))
+                {
+                    self.binds[a.index()] = bind;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Qualité du rendu demandée au moteur.
+    pub fn quality(&self) -> Quality {
+        Quality {
+            shadows: self.shadows as u32,
+            ambient_occlusion: self.ambient_occlusion,
+            bloom: self.bloom,
+            god_rays: self.bloom,
+            textures: true,
+            render_scale: self.render_scale,
+        }
+    }
+
+    /// (msaa, distance, détails, ombres, occlusion, halo, échelle) de chaque groupe de `PRESETS`.
+    const PRESET_VALUES: [(u32, usize, usize, usize, bool, bool, f32); 4] = [
+        (1, 1, 0, 0, false, false, 0.75),
+        (2, 1, 1, 1, false, true, 1.0),
+        (4, 2, 2, 2, true, true, 1.0),
+        (8, 3, 2, 3, true, true, 1.0),
+    ];
+
+    pub fn preset(&self) -> usize {
+        let now = (
+            self.msaa,
+            self.view_distance,
+            self.detail,
+            self.shadows,
+            self.ambient_occlusion,
+            self.bloom,
+            self.render_scale,
+        );
+        Self::PRESET_VALUES.iter().position(|p| *p == now).unwrap_or(PRESETS.len() - 1)
+    }
+
+    pub fn apply_preset(&mut self, index: usize) {
+        if let Some(p) = Self::PRESET_VALUES.get(index) {
+            (
+                self.msaa,
+                self.view_distance,
+                self.detail,
+                self.shadows,
+                self.ambient_occlusion,
+                self.bloom,
+                self.render_scale,
+            ) = *p;
+        }
     }
 
     pub fn save(&self) {
@@ -295,6 +372,10 @@ impl Settings {
         let _ = writeln!(out, "fullscreen={}", self.fullscreen);
         let _ = writeln!(out, "view_distance={}", self.view_distance);
         let _ = writeln!(out, "detail={}", self.detail);
+        let _ = writeln!(out, "shadows={}", self.shadows);
+        let _ = writeln!(out, "ambient_occlusion={}", self.ambient_occlusion);
+        let _ = writeln!(out, "bloom={}", self.bloom);
+        let _ = writeln!(out, "render_scale={}", self.render_scale);
         let _ = writeln!(out, "show_fps={}", self.show_fps);
         let _ = writeln!(out, "show_speed={}", self.show_speed);
         let _ = writeln!(out, "show_weapon={}", self.show_weapon);
@@ -302,6 +383,7 @@ impl Settings {
         let _ = writeln!(out, "dynamic_fov={}", self.dynamic_fov);
         let _ = writeln!(out, "camera_tilt={}", self.camera_tilt);
         let _ = writeln!(out, "show_hints={}", self.show_hints);
+        let _ = writeln!(out, "show_ghost={}", self.show_ghost);
         let _ = writeln!(out, "vol_master={}", self.vol_master);
         let _ = writeln!(out, "vol_effects={}", self.vol_effects);
         let _ = writeln!(out, "vol_ambience={}", self.vol_ambience);

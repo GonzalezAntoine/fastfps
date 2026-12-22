@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use fastfps_engine::prelude::*;
 
-use crate::level::{JumpPad, Level, Prop, TAG_PROP};
+use crate::level::{JumpPad, Level, Mood, Prop, TAG_PROP};
 use crate::assets::{self, ModelId};
 use crate::models::{self, pal};
 
@@ -344,6 +344,7 @@ pub fn list() -> Vec<MapInfo> {
 pub fn delete(file: &str) {
     let _ = std::fs::remove_file(maps_dir().join(format!("{file}.map")));
     let _ = std::fs::remove_file(crate::data_dir().join(format!("records_{file}.cfg")));
+    let _ = std::fs::remove_file(crate::data_dir().join(format!("records_{file}.ghost")));
 }
 
 /// Premier nom libre : « Carte 1 », « Carte 2 »…
@@ -361,6 +362,7 @@ pub fn new_name() -> String {
 
 pub struct Kit {
     pub cube: (MeshData, MeshId),
+    pub lava: (MeshData, MeshId),
     pub ramp: (MeshData, MeshId),
     pub cylinder: (MeshData, MeshId),
     pub shrine: (MeshData, MeshId),
@@ -381,9 +383,12 @@ impl Kit {
             };
             (data, id)
         };
-        let cube = mesh(MeshData::cuboid(Vec3::ONE, Color::WHITE));
-        let ramp = mesh(MeshData::ramp(Vec3::ONE, Color::WHITE));
-        let cylinder = mesh(MeshData::cylinder(0.5, 1.0, 10, Color::WHITE));
+        let stone = |m: MeshData| m.with_surface(models::MASONRY);
+        let cube = mesh(stone(MeshData::cuboid(Vec3::ONE, Color::WHITE)));
+        let ramp = mesh(stone(MeshData::ramp(Vec3::ONE, Color::WHITE)));
+        let cylinder = mesh(stone(MeshData::cylinder(0.5, 1.0, 10, Color::WHITE)));
+        let melt = Surface::new(1.0, 0.0, Texture::Lava);
+        let lava = mesh(MeshData::cuboid(Vec3::ONE, Color::WHITE).with_surface(melt));
         let Model { body, glow } = assets::load(ModelId::Shrine);
         let shrine = mesh(body);
         let shrine_runes = mesh(glow).1;
@@ -391,9 +396,9 @@ impl Kit {
         let pad = mesh(body);
         let pad_glow = mesh(glow).1;
         let brazier = mesh(assets::load(ModelId::Brazier).body).1;
-        let flame = mesh(models::flame()).1;
-        let sea = mesh(MeshData::plane(vec2(1200.0, 1200.0), Color::hex(pal::LAVA))).1;
-        Self { cube, ramp, cylinder, shrine, shrine_runes, pad, pad_glow, brazier, flame, sea }
+        let flame = mesh(models::dress(models::flame(), models::SMOOTH)).1;
+        let sea = mesh(MeshData::plane(vec2(1200.0, 1200.0), Color::hex(pal::LAVA)).with_surface(melt)).1;
+        Self { cube, lava, ramp, cylinder, shrine, shrine_runes, pad, pad_glow, brazier, flame, sea }
     }
 
     /// Mesh unité d'un objet redimensionnable.
@@ -401,6 +406,7 @@ impl Kit {
         match kind {
             Kind::Ramp => &self.ramp,
             Kind::Pillar => &self.cylinder,
+            Kind::Lava => &self.lava,
             _ => &self.cube,
         }
     }
@@ -472,6 +478,10 @@ pub fn build(map: &MapData, kit: &Kit, world: &mut CollisionWorld) -> Level {
     });
 
     Level {
+        mood: Mood::Lava,
+        traps: Default::default(),
+        gates: Vec::new(),
+        route: Vec::new(),
         props,
         checkpoints,
         kill_y,

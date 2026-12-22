@@ -12,6 +12,7 @@
 
 pub mod app;
 pub mod audio;
+mod bvh;
 pub mod camera;
 pub mod character;
 pub mod color;
@@ -37,13 +38,13 @@ pub mod prelude {
     pub use crate::camera::Camera;
     pub use crate::color::Color;
     pub use crate::input::Input;
-    pub use crate::mesh::{MeshBuilder, MeshData, Vertex};
+    pub use crate::mesh::{MeshBuilder, MeshData, Surface, Texture, Vertex};
     pub use crate::model::Model;
     pub use crate::physics::{
         Aabb, CharacterController, ColliderId, CollisionWorld, MoveEvents, MoveInput,
         MoveSettings, Ray, RayHit, Triangle,
     };
-    pub use crate::render::{Environment, Frame, MeshId, PointLight, RenderStats};
+    pub use crate::render::{Environment, Frame, MeshId, PointLight, Quality, RenderStats, StaticProp};
     pub use crate::time::Time;
     pub use crate::transform::Transform;
     pub use crate::ui::{Align, Rect, Ui, UiState};

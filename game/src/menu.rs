@@ -5,10 +5,11 @@ use fastfps_engine::ui::Theme;
 
 use crate::settings::{
     bind_label, is_bindable, is_bindable_button, Action, Bind, Settings, CROSSHAIR_COLORS,
-    DETAIL_LEVELS, FPS_LIMITS, VIEW_DISTANCES,
+    DETAIL_LEVELS, FPS_LIMITS, PRESETS, SHADOW_LEVELS, VIEW_DISTANCES,
 };
 use crate::custom::{self, MapInfo};
-use crate::speedrun::{format_date, format_time, Records, Results};
+use crate::campaign::STATIONS;
+use crate::speedrun::{format_date, format_time, Medal, Records, Results};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -16,9 +17,18 @@ pub enum Screen {
     Hidden,
     Main,
     Settings,
+    Stations,
     Records,
     Maps,
     Credits,
+}
+
+/// Choix de l'écran de fin de course.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultChoice {
+    Restart,
+    Next,
+    Menu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +55,7 @@ pub struct MenuResult {
     /// Un réglage a changé : il faut l'appliquer.
     pub changed: bool,
     pub start_arena: bool,
-    pub start_challenge: bool,
+    pub start_station: Option<usize>,
     pub start_horde: bool,
     /// Jouer cette carte perso (nom de fichier).
     pub play_map: Option<String>,
@@ -56,10 +66,11 @@ pub struct MenuResult {
 /// Ce que le menu doit savoir de la partie.
 pub struct MenuInfo<'a> {
     pub perf: PerfInfo,
-    pub records: &'a Records,
-    pub in_challenge: bool,
+    /// Records de chaque station.
+    pub records: &'a [Records],
+    /// Station en cours.
+    pub station: Option<usize>,
     pub in_horde: bool,
-    pub challenge_targets: usize,
     /// Records de la Horde : (vague, score, ennemis tués).
     pub horde_best: (u32, u32, u32),
 }
@@ -72,6 +83,8 @@ pub struct Menu {
     capture_armed: bool,
     maps: Vec<MapInfo>,
     confirm_delete: Option<String>,
+    /// Station affichée par l'écran des records.
+    records_of: usize,
     /// La partie a commencé (« Reprendre » au lieu de « Jouer »).
     pub started: bool,
 }
@@ -94,6 +107,7 @@ impl Menu {
             capture_armed: false,
             maps: Vec::new(),
             confirm_delete: None,
+            records_of: 0,
             started: false,
         }
     }
@@ -135,13 +149,13 @@ impl Menu {
                 settings.save();
                 self.screen = Screen::Main;
             }
-            Screen::Records | Screen::Maps | Screen::Credits => self.screen = Screen::Main,
+            Screen::Stations | Screen::Records | Screen::Maps | Screen::Credits => self.screen = Screen::Main,
             Screen::Main if self.started => result.resume = true,
             _ => {}
         }
     }
 
-    /// Écran de fin de course. Renvoie (recommencer, retour au menu).
+    /// Écran de fin de course.
     pub fn draw_results(
         &mut self,
         input: &Input,
@@ -149,12 +163,12 @@ impl Menu {
         results: &Results,
         records: &Records,
         restart_label: &str,
-    ) -> (bool, bool) {
+    ) -> Option<ResultChoice> {
         let mut ui = Ui::new(&mut self.ui, input, frame);
         ui.theme = theme();
         let screen = ui.screen();
         ui.rect(Rect::new(0.0, 0.0, screen.x, screen.y), Color::hex(0x0a0204).with_alpha(0.6));
-        let panel = Rect::centered(screen * 0.5, ui.px(620.0), ui.px(520.0));
+        let panel = Rect::centered(screen * 0.5, ui.px(680.0), ui.px(580.0));
         ui.panel(panel);
         let pad = ui.px(28.0);
         let inner = Rect::new(panel.x + pad, panel.y + pad, panel.w - 2.0 * pad, panel.h - 2.0 * pad);
@@ -185,6 +199,21 @@ impl Menu {
         ui.label(line(y, ui.px(20.0)), &info, ui.font(2.0), ui.theme.text_dim, Align::Center);
         y += ui.px(36.0);
 
+        // Médaille
+        if results.medal.is_some() || results.next_medal.is_some() {
+            let (text, color) = match results.medal {
+                Some(m) => (format!("Medaille : {}", m.name()), m.color()),
+                None => ("Pas encore de medaille".to_string(), ui.theme.text_dim),
+            };
+            ui.label(line(y, ui.px(24.0)), &text, ui.font(3.0), color, Align::Center);
+            y += ui.px(30.0);
+            if let Some((m, t)) = results.next_medal {
+                let text = format!("Prochaine : {} en {}", m.name(), format_time(t));
+                ui.label(line(y, ui.px(20.0)), &text, ui.font(2.0), ui.theme.text_dim, Align::Center);
+            }
+            y += ui.px(32.0);
+        }
+
         // Top 5
         let size = ui.font(2.0);
         for (i, run) in records.runs.iter().take(5).enumerate() {
@@ -195,11 +224,22 @@ impl Menu {
             y += ui.px(24.0);
         }
 
-        let bw = (inner.w - ui.px(16.0)) * 0.5;
+        let mut choices = vec![(ResultChoice::Restart, format!("Recommencer ({restart_label})"))];
+        if results.has_next {
+            choices.push((ResultChoice::Next, "Station suivante".to_string()));
+        }
+        choices.push((ResultChoice::Menu, "Menu".to_string()));
+        let n = choices.len() as f32;
+        let bw = (inner.w - ui.px(12.0) * (n - 1.0)) / n;
         let by = inner.y + inner.h - ui.px(46.0);
-        let restart = ui.button(Rect::new(inner.x, by, bw, ui.px(46.0)), &format!("Recommencer ({restart_label})"));
-        let menu = ui.button(Rect::new(inner.x + bw + ui.px(16.0), by, bw, ui.px(46.0)), "Menu principal");
-        (restart, menu)
+        let mut picked = None;
+        for (i, (choice, text)) in choices.iter().enumerate() {
+            let x = inner.x + i as f32 * (bw + ui.px(12.0));
+            if ui.button(Rect::new(x, by, bw, ui.px(46.0)), text) {
+                picked = Some(*choice);
+            }
+        }
+        picked
     }
 
     /// Écran de fin de partie de la Horde. Renvoie (recommencer, retour au menu).
@@ -278,11 +318,14 @@ impl Menu {
             Screen::Hidden => {}
             Screen::Main => match draw_main(&mut ui, self.started, info, input, settings) {
                 Some(MainChoice::Resume) => result.resume = true,
-                Some(MainChoice::Challenge) => result.start_challenge = true,
+                Some(MainChoice::Stations) => self.screen = Screen::Stations,
                 Some(MainChoice::Arena) => result.start_arena = true,
                 Some(MainChoice::Horde) => result.start_horde = true,
                 Some(MainChoice::Credits) => self.screen = Screen::Credits,
-                Some(MainChoice::Records) => self.screen = Screen::Records,
+                Some(MainChoice::Records) => {
+                    self.records_of = info.station.unwrap_or(self.records_of);
+                    self.screen = Screen::Records;
+                }
                 Some(MainChoice::Maps) => {
                     self.maps = custom::list();
                     self.confirm_delete = None;
@@ -293,6 +336,11 @@ impl Menu {
                     settings.save();
                     result.quit = true;
                 }
+                None => {}
+            },
+            Screen::Stations => match draw_stations(&mut ui, info) {
+                Some(Some(i)) => result.start_station = Some(i),
+                Some(None) => self.screen = Screen::Main,
                 None => {}
             },
             Screen::Maps => {
@@ -318,7 +366,10 @@ impl Menu {
                 }
             }
             Screen::Records => {
-                if draw_records(&mut ui, info.records, info.challenge_targets, info.horde_best) {
+                let mut of = self.records_of;
+                let back = draw_records(&mut ui, info.records, &mut of, info.horde_best);
+                self.records_of = of;
+                if back {
                     self.screen = Screen::Main;
                 }
             }
@@ -343,7 +394,7 @@ impl Menu {
 
 enum MainChoice {
     Resume,
-    Challenge,
+    Stations,
     Horde,
     Arena,
     Records,
@@ -368,8 +419,7 @@ fn draw_main(ui: &mut Ui, started: bool, info: &MenuInfo, input: &Input, setting
     if started {
         buttons.push((MainChoice::Resume, "Reprendre"));
     }
-    let challenge_label = if started && info.in_challenge { "Recommencer le defi" } else { "Defi : Le Calvaire" };
-    buttons.push((MainChoice::Challenge, challenge_label));
+    buttons.push((MainChoice::Stations, "Les Stations (parcours)"));
     let horde_label = if started && info.in_horde { "Recommencer la Horde" } else { "Horde (survie)" };
     buttons.push((MainChoice::Horde, horde_label));
     buttons.push((MainChoice::Arena, "Arene libre"));
@@ -391,7 +441,7 @@ fn draw_main(ui: &mut Ui, started: bool, info: &MenuInfo, input: &Input, setting
     let help = format!(
         "{}{}{}{} : bouger    {} : sauter (x2 en l'air, wall jump)\n\
          {} : sprint    {} : glissade (en courant)\n\
-         {} : dash    {} : flash    {} : tirer    {} : recommencer le defi\n\
+         {} : dash    {} : flash    {} : tirer    {} : recommencer\n\
          Cours le long d'un mur pour faire un wall run.\n\
          Saute contre un rebord en avancant pour l'escalader.",
         l(Action::Forward),
@@ -518,14 +568,81 @@ fn draw_maps(ui: &mut Ui, maps: &[MapInfo], confirm: &mut Option<String>) -> Opt
     choice
 }
 
+/// Choix d'une station : `Some(Some(i))` pour jouer, `Some(None)` pour revenir au menu.
+fn draw_stations(ui: &mut Ui, info: &MenuInfo) -> Option<Option<usize>> {
+    let screen = ui.screen();
+    let panel = Rect::centered(screen * 0.5, ui.px(1060.0).min(screen.x - 20.0), ui.px(670.0).min(screen.y - 20.0));
+    ui.panel(panel);
+    let pad = ui.px(24.0);
+    let title = ui.font(4.0);
+    let size = ui.font(2.0);
+    ui.text(panel.x + pad, panel.y + pad, title, ui.theme.text, "Les Stations");
+    let earned: Vec<Option<Medal>> =
+        STATIONS.iter().zip(info.records).map(|(s, r)| r.best().and_then(|t| s.medal(t))).collect();
+    let count = |m: Medal| earned.iter().filter(|e| e.is_some_and(|e| e >= m)).count();
+    let summary = format!("Eclipse {}/{n}   Or {}/{n}   Bronze {}/{n}", count(Medal::Eclipse), count(Medal::Gold), count(Medal::Bronze), n = STATIONS.len());
+    let head = Rect::new(panel.x + pad, panel.y + pad, panel.w - 2.0 * pad, Frame::text_height(title));
+    ui.label(head, &summary, size, Color::hex(0xffc94a), Align::Right);
+
+    let mut choice = None;
+    let top = panel.y + pad + Frame::text_height(title) + ui.px(20.0);
+    let (row_h, gap) = (ui.px(76.0), ui.px(8.0));
+    for (i, s) in STATIONS.iter().enumerate() {
+        let r = Rect::new(panel.x + pad, top + i as f32 * (row_h + gap), panel.w - 2.0 * pad, row_h);
+        let hot = ui.hovered(r);
+        ui.rect(r, Color::hex(if hot { 0x2c1416 } else { 0x1a0c0e }).with_alpha(0.9));
+        let edge = earned[i].map_or(ui.theme.border, Medal::color);
+        ui.rect(Rect::new(r.x, r.y, ui.px(6.0), r.h), edge);
+
+        let x = r.x + ui.px(22.0);
+        ui.text(x, r.y + ui.px(12.0), ui.font(3.0), ui.theme.text, &format!("{}. {}", i + 1, s.name));
+        // Difficulté : une goutte de sang par niveau
+        for d in 0..6 {
+            let on = d < s.difficulty;
+            let c = if on { ui.theme.accent } else { Color::hex(0x3a2426) };
+            ui.rect(Rect::new(x + ui.px(290.0 + d as f32 * 15.0), r.y + ui.px(16.0), ui.px(10.0), ui.px(14.0)), c);
+        }
+        ui.text(x, r.y + ui.px(48.0), size, ui.theme.text_dim, s.theme);
+
+        // Record et prochaine médaille, à gauche du bouton
+        let play = Rect::new(r.x + r.w - ui.px(150.0), r.y + ui.px(17.0), ui.px(136.0), ui.px(42.0));
+        let info_r = Rect::new(play.x - ui.px(290.0), r.y + ui.px(10.0), ui.px(276.0), ui.px(20.0));
+        let best = info.records.get(i).and_then(Records::best);
+        let (text, color) = match (best, earned[i]) {
+            (Some(t), Some(m)) => (format!("{}  {}", m.name(), format_time(t)), m.color()),
+            (Some(t), None) => (format_time(t), ui.theme.text),
+            _ => ("Jamais terminee".to_string(), ui.theme.text_dim),
+        };
+        ui.label(info_r, &text, size, color, Align::Right);
+        if let Some((m, t)) = s.next_medal(earned[i]) {
+            let low = Rect::new(info_r.x, r.y + ui.px(28.0), info_r.w, info_r.h);
+            ui.label(low, &format!("{} : {}", m.name(), format_time(t)), size, ui.theme.text_dim, Align::Right);
+        }
+        let label = if info.station == Some(i) { "Rejouer" } else { "Jouer" };
+        if ui.button(play, label) {
+            choice = Some(Some(i));
+        }
+    }
+    let (bw, fh) = (ui.px(220.0), ui.px(46.0));
+    if ui.button(Rect::new(panel.x + panel.w - pad - bw, panel.y + panel.h - pad - fh, bw, fh), "Retour") {
+        choice = Some(None);
+    }
+    choice
+}
+
 /// Écran des records. Renvoie `true` pour revenir au menu.
-fn draw_records(ui: &mut Ui, records: &Records, targets: usize, horde: (u32, u32, u32)) -> bool {
+fn draw_records(ui: &mut Ui, all: &[Records], of: &mut usize, horde: (u32, u32, u32)) -> bool {
+
     let screen = ui.screen();
     let panel = Rect::centered(screen * 0.5, ui.px(900.0).min(screen.x - 20.0), ui.px(620.0).min(screen.y - 20.0));
     ui.panel(panel);
     let pad = ui.px(24.0);
     let title = ui.font(4.0);
-    ui.text(panel.x + pad, panel.y + pad, title, ui.theme.text, "Records - Le Calvaire");
+    ui.text(panel.x + pad, panel.y + pad, title, ui.theme.text, "Records");
+    let names: Vec<&str> = STATIONS.iter().map(|s| s.name).collect();
+    let pick = Rect::new(panel.x + panel.w - pad - ui.px(380.0), panel.y + pad - ui.px(4.0), ui.px(380.0), ui.px(38.0));
+    ui.choice(pick, &names, of);
+    let records = &all[(*of).min(all.len() - 1)];
     let size = ui.font(2.0);
     let line_h = ui.px(24.0);
     let top = panel.y + pad + Frame::text_height(title) + ui.px(26.0);
@@ -549,7 +666,7 @@ fn draw_records(ui: &mut Ui, records: &Records, targets: usize, horde: (u32, u32
     let rx = panel.x + 2.0 * pad + col_w;
     ui.text(rx, top, size, ui.theme.accent, "Record : temps par cible");
     if records.pb_splits.is_empty() {
-        ui.text(rx, top + line_h * 1.5, size, ui.theme.text_dim, "Termine le defi !");
+        ui.text(rx, top + line_h * 1.5, size, ui.theme.text_dim, "Termine le parcours !");
     }
     for (i, split) in records.pb_splits.iter().enumerate() {
         let y = top + line_h * (i as f32 + 1.5);
@@ -558,9 +675,9 @@ fn draw_records(ui: &mut Ui, records: &Records, targets: usize, horde: (u32, u32
         ui.text(rx + ui.px(110.0), y, size, ui.theme.text, &format_time(*split));
         ui.label(Rect::new(rx, y, col_w, Frame::text_height(size)), &gold, size, ui.theme.text_dim, Align::Right);
     }
-    if let Some(sob) = records.sum_of_best(targets) {
+    if let Some(sob) = records.sum_of_best(records.pb_splits.len()) {
         let y = top + line_h * (records.pb_splits.len() as f32 + 2.5);
-        ui.text(rx, y, size, Color::hex(0xffc94a), &format!("Temps ideal (meilleurs segments) : {}", format_time(sob)));
+        ui.text(rx, y, size, Color::hex(0xffc94a), &format!("Temps ideal : {}", format_time(sob)));
     }
 
     // Records de la Horde (en bas)
@@ -720,8 +837,11 @@ fn draw_settings(
             label!(l, "Inclinaison en wall run");
             changed |= ui.toggle(r, &mut s.camera_tilt);
             let (l, r) = row(9);
-            label!(l, "Astuces pendant le defi");
+            label!(l, "Astuces des parcours");
             changed |= ui.toggle(r, &mut s.show_hints);
+            let (l, r) = row(10);
+            label!(l, "Fantome du record");
+            changed |= ui.toggle(r, &mut s.show_ghost);
         }
         Tab::Performance => {
             let (l, r) = row(0);
@@ -738,19 +858,41 @@ fn draw_settings(
                 changed = true;
             }
             let (l, r) = row(2);
+            label!(l, "Qualite graphique");
+            let mut preset = s.preset();
+            let shown = if preset + 1 == PRESETS.len() { &PRESETS[..] } else { &PRESETS[..PRESETS.len() - 1] };
+            if ui.choice(r, shown, &mut preset) {
+                s.apply_preset(preset);
+                changed = true;
+            }
+            let (l, r) = row(3);
+            label!(l, "Ombres");
+            changed |= ui.choice(r, &SHADOW_LEVELS, &mut s.shadows);
+            let (l, r) = row(4);
+            label!(l, "Echelle de rendu");
+            let text = format!("{:.0} %", s.render_scale * 100.0);
+            changed |= ui.slider(4, r, &mut s.render_scale, 0.5, 1.0, 0.05, &text);
+            let (l, r) = row(5);
+            label!(l, "Occlusion ambiante");
+            changed |= ui.toggle(r, &mut s.ambient_occlusion);
+            let (l, r) = row(6);
+            label!(l, "Halo et rayons de lumiere");
+            changed |= ui.toggle(r, &mut s.bloom);
+            let (l, r) = row(7);
             label!(l, "Afficher les FPS");
             changed |= ui.toggle(r, &mut s.show_fps);
-            let (l, r) = row(3);
+            let (l, r) = row(8);
             label!(l, "Afficher la vitesse");
             changed |= ui.toggle(r, &mut s.show_speed);
 
-            let (l, _) = row(5);
+            let (l, _) = row(9);
             let info = format!(
-                "{:.0} FPS  ({:.2} ms par image)\n\
+                "{:.0} FPS  ({:.2} ms par image, dont processeur {:.2} ms)\n\
                  {} appels de dessin, {} objets affiches, {} hors champ\n\
                  {} triangles",
                 perf.fps,
                 perf.frame_ms,
+                perf.stats.cpu_ms,
                 perf.stats.draw_calls,
                 perf.stats.instances,
                 perf.stats.culled,
@@ -758,8 +900,7 @@ fn draw_settings(
             );
             ui.text(l.x, l.y, label_size, ui.theme.text_dim, &info);
             if s.vsync && s.fps_limit == 0 {
-                let (l, _) = row(8);
-                ui.text(l.x, l.y, label_size, ui.theme.text_dim, "La VSync limite les FPS a la frequence de l'ecran.");
+                ui.text(l.x, l.y + ui.px(56.0), label_size, ui.theme.text_dim, "La VSync limite les FPS a la frequence de l'ecran.");
             }
         }
         Tab::Sound => {
@@ -809,6 +950,7 @@ fn draw_settings(
                 s.dynamic_fov = d.dynamic_fov;
                 s.camera_tilt = d.camera_tilt;
                 s.show_hints = d.show_hints;
+                s.show_ghost = d.show_ghost;
             }
             Tab::Performance => {
                 s.vsync = d.vsync;

@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod campaign;
 mod challenge;
 mod custom;
 mod editor;
@@ -18,20 +19,23 @@ mod models;
 mod settings;
 mod sfx;
 mod speedrun;
+mod traps;
 
 use std::f32::consts::TAU;
 
 use fastfps_engine::noise::Rng;
 use fastfps_engine::prelude::*;
 use assets::{Change, ModelId, Watcher};
+use campaign::STATIONS;
 use custom::{Kit, MapData};
 use editor::{EdSound, Editor, EditorAction, EyeMeshes};
 use horde::{EnemyKind, EnemyState, Horde, HordeEvent, HordeRecords, PlayerView};
-use level::Level;
-use menu::{Menu, MenuInfo, PerfInfo, Screen};
+use level::{Level, Mood};
+use menu::{Menu, MenuInfo, PerfInfo, ResultChoice, Screen};
 use settings::{bind_label, Action, Settings, VIEW_DISTANCES};
 use sfx::Sfx;
-use speedrun::{format_delta, format_time, Records, Results, Run, SplitPopup};
+use speedrun::{format_delta, format_time, Ghost, Medal, Records, Results, Run, SplitPopup};
+use traps::{TrapState, CRUMBLE_DELAY, CRUMBLE_RETURN, SOUL_RETURN};
 
 /// Bit qui marque les colliders de cibles ; les 32 bits bas contiennent l'index.
 const TAG_TARGET: u64 = 1 << 32;
@@ -39,6 +43,8 @@ const TRACER_LIFE: f32 = 0.08;
 const FIRE_INTERVAL: f32 = 0.14;
 const RESPAWN_DELAY: f32 = 3.0;
 const EMBER_COUNTS: [usize; 3] = [0, 120, 260];
+
+const SPRINT_SPEED: f32 = 10.5;
 
 // Capacités
 const DASH_SPEED: f32 = 24.0;
@@ -52,6 +58,9 @@ const FLASH_COOLDOWN_CHALLENGE: f32 = 3.0;
 /// Portée de l'arme en défi : il faut s'approcher des cibles.
 const CHALLENGE_RANGE: f32 = 32.0;
 const JUMP_BUFFER: f32 = 0.15;
+const SOUL_COLOR: Color = Color::linear(0.16, 0.85, 1.0);
+/// Morts dans la même section avant d'afficher le guide.
+const GUIDE_AFTER: u32 = 3;
 /// Durée d'affichage d'un message sur les modèles.
 const TOAST_TIME: f32 = 5.0;
 
@@ -90,6 +99,14 @@ struct Meshes {
     flash: MeshId,
 }
 
+struct TrapMeshes {
+    plate: MeshId,
+    slab: MeshId,
+    blade: MeshId,
+    blade_edge: MeshId,
+    specter: MeshId,
+}
+
 struct HordeMeshes {
     ghoul: MeshId,
     ghoul_eyes: MeshId,
@@ -106,34 +123,13 @@ struct Ember {
     phase: f32,
 }
 
-/// Ambiance « éclipse » : soleil noir, ciel sang, brouillard rouge.
-fn eclipse_environment() -> Environment {
-    Environment {
-        sun_direction: vec3(0.12, 0.62, -0.78).normalize(),
-        sun_color: Color::hex(0xff6a35),
-        sun_intensity: 1.1,
-        ambient_sky: Color::hex(0x9a4050).scale(0.85),
-        ambient_ground: Color::hex(0x4a2224).scale(0.9),
-        sky_zenith: Color::hex(0x080103),
-        sky_horizon: Color::hex(0x5e140e),
-        fog_density: 0.012,
-        fog_start: 14.0,
-        eclipse: 1.0,
-        sun_size: 0.075,
-        sky_swirl: 1.0,
-        cloud_color: Color::hex(0x0e0203),
-        saturation: 1.05,
-        contrast: 1.0,
-        exposure: 1.3,
-    }
-}
-
+/// Mode de jeu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
     /// Arène libre : cibles qui réapparaissent, score.
     Arena,
-    /// Défi chronométré « Le Calvaire ».
-    Challenge,
+    /// Parcours chronométré (numéro dans `STATIONS`).
+    Station(usize),
     /// Carte créée dans l'éditeur (nom de fichier), mêmes règles que le défi.
     Custom(String),
     /// Survie contre des vagues de démons, dans l'arène.
@@ -141,9 +137,9 @@ enum Mode {
 }
 
 impl Mode {
-    /// Mode chronométré (défi ou carte perso).
+    /// Mode chronométré (station ou carte perso).
     fn timed(&self) -> bool {
-        matches!(self, Mode::Challenge | Mode::Custom(_))
+        matches!(self, Mode::Station(_) | Mode::Custom(_))
     }
 
     /// Niveau utilisé par le mode (la Horde se joue dans l'arène).
@@ -201,9 +197,11 @@ struct FpsGame {
     /// On teste la carte de l'éditeur (Échap y revient, pas de record).
     testing: bool,
     custom_map: Option<MapData>,
-    challenge_records: Records,
+    station_records: Vec<Records>,
     world: CollisionWorld,
     level: Level,
+    /// Le décor à l'écran n'est plus celui de `level`.
+    scene_changed: bool,
     meshes: Meshes,
     target_data: MeshData,
     player: CharacterController,
@@ -221,6 +219,16 @@ struct FpsGame {
     records: Records,
     run: Run,
     results: Option<Results>,
+    /// Meilleure course, et enregistrement de la course en cours.
+    ghost: Ghost,
+    ghost_run: Ghost,
+    /// Le joueur est sur un checkpoint verrouillé : il reste une cible derrière lui.
+    locked: bool,
+    /// Morts depuis le dernier checkpoint : au bout de quelques-unes, des lueurs montrent le chemin.
+    section_deaths: u32,
+    /// Mécanismes du niveau actif.
+    traps: TrapState,
+    trap_meshes: TrapMeshes,
     death_flash: f32,
 
     // Entrées / capacités
@@ -275,11 +283,14 @@ struct FpsGame {
     /// Mode capture automatique (tests) : `FASTFPS_SCREENSHOT=chemin`, `FASTFPS_VIEW=menu|settings:N|game`.
     auto_screenshot: Option<(String, String)>,
     screenshot_taken: bool,
+    /// Mesures de `FASTFPS_BENCH` : (durée de l'image, temps processeur) en ms.
+    bench: Option<Vec<(f32, f32)>>,
 }
 
 fn apply_settings(ctx: &mut Context, s: &mut Settings) {
     ctx.set_vsync(s.vsync);
     s.msaa = ctx.set_msaa(s.msaa);
+    ctx.set_quality(s.quality());
     ctx.set_fps_limit((s.fps_limit > 0).then_some(s.fps_limit as f32));
     ctx.set_fullscreen(s.fullscreen);
 }
@@ -306,14 +317,15 @@ impl FpsGame {
         std::mem::swap(&mut self.world, &mut stage.world);
         std::mem::swap(&mut self.level, &mut stage.level);
         std::mem::swap(&mut self.targets, &mut stage.targets);
+        self.scene_changed = true;
         let old = std::mem::replace(&mut self.mode, mode);
         if !matches!(old, Mode::Custom(_)) {
             self.stash.push((old.stage(), stage));
         }
     }
 
-    /// Lance (ou relance) l'arène, la Horde ou le défi depuis le début.
-    fn start(&mut self, mode: Mode) {
+    /// Lance (ou relance) l'arène, la Horde ou une station depuis le début.
+    fn start(&mut self, ctx: &mut Context, mode: Mode) {
         self.leave_run();
         self.testing = false;
         let wanted = mode.stage();
@@ -321,6 +333,12 @@ impl FpsGame {
             if let Some(i) = self.stash.iter().position(|(m, _)| *m == wanted) {
                 let (_, stage) = self.stash.remove(i);
                 self.activate(mode.clone(), stage);
+            } else if let Mode::Station(i) = wanted {
+                // Construite à la première visite, puis gardée de côté.
+                let mut world = CollisionWorld::new();
+                let level = STATIONS[i].build(Some(ctx), &mut world);
+                let targets = make_targets(&level);
+                self.activate(mode.clone(), Stage { world, level, targets });
             }
         }
         self.mode = mode;
@@ -328,6 +346,114 @@ impl FpsGame {
     }
 
     // ---- Son ---------------------------------------------------------------------
+
+    /// Plateformes mobiles, dalles fragiles, âmes et lames, lissées entre deux pas fixes.
+    fn draw_traps(&self, frame: &mut Frame, alpha: f32, step: f32, t: f32) {
+        let traps = &self.level.traps;
+        let m = &self.trap_meshes;
+        let clock = self.traps.clock - step + step * alpha;
+        let rail = Color::hex(0xff5a2a).with_alpha(0.35);
+        for mover in &traps.movers {
+            let at = mover.path.at(clock);
+            frame.draw(m.plate, Mat4::from_scale_rotation_translation(mover.size, Quat::IDENTITY, at), Color::WHITE);
+            // Liseré lumineux : on voit la plateforme de loin
+            let band = vec3(mover.size.x + 0.05, 0.09, mover.size.z + 0.05);
+            let band = Mat4::from_scale_rotation_translation(band, Quat::IDENTITY, at + Vec3::Y * 0.08);
+            frame.draw_emissive(self.meshes.cube, band, Color::hex(0xffa23a), 0.9);
+            frame.line(mover.path.a, mover.path.b, rail);
+        }
+        for (i, slab) in traps.crumbles.iter().enumerate() {
+            let crack = self.traps.cracks[i];
+            let (mut at, mut size, mut glow) = (slab.center, slab.size, 0.0);
+            if crack >= CRUMBLE_DELAY {
+                let gone = crack - CRUMBLE_DELAY;
+                let back = gone - (CRUMBLE_RETURN - 0.35);
+                if back > 0.0 {
+                    size *= (back / 0.35).clamp(0.05, 1.0); // elle se reforme
+                } else if gone < 0.9 {
+                    at.y -= gone * gone * 14.0; // elle tombe
+                } else {
+                    continue;
+                }
+            } else if crack >= 0.0 {
+                // Elle tremble et rougeoie avant de céder
+                glow = crack / CRUMBLE_DELAY;
+                at += vec3((t * 71.0).sin(), (t * 93.0).sin() * 0.4, (t * 83.0).sin()) * 0.05 * glow;
+            }
+            let tr = Mat4::from_scale_rotation_translation(size, Quat::IDENTITY, at);
+            frame.draw_emissive(m.slab, tr, Color::WHITE.lerp(Color::hex(0xff5a1a), glow), glow * 0.7);
+        }
+        for (i, &at) in traps.souls.iter().enumerate() {
+            let left = self.traps.souls[i];
+            let bob = Vec3::Y * (0.12 * (t * 2.2 + i as f32).sin());
+            let spin = Quat::from_rotation_y(t * 1.8 + i as f32) * Quat::from_rotation_x(0.35);
+            if left > 0.0 {
+                // Braise qui se ravive
+                let s = 0.35 + 0.5 * (1.0 - left / SOUL_RETURN);
+                let tr = Mat4::from_scale_rotation_translation(Vec3::splat(s), spin, at);
+                frame.draw_emissive(self.horde_meshes.soul, tr, SOUL_COLOR.scale(0.35), 0.4);
+            } else {
+                let tr = Mat4::from_scale_rotation_translation(Vec3::splat(1.9), spin, at + bob);
+                frame.draw_emissive(self.horde_meshes.soul, tr, SOUL_COLOR, 1.0);
+                frame.point_light(at + bob, SOUL_COLOR, 2.6, 11.0);
+            }
+        }
+        for blade in &traps.blades {
+            let at = blade.path.at(clock);
+            let face = Quat::from_rotation_arc(Vec3::Z, blade.axis);
+            let tr = Mat4::from_scale_rotation_translation(Vec3::splat(blade.radius), face * Quat::from_rotation_z(t * 11.0), at);
+            frame.draw(m.blade, tr, Color::WHITE);
+            frame.draw_emissive(m.blade_edge, tr, Color::WHITE, 0.95);
+            frame.point_light(at, Color::hex(0xff3a18), 1.4, 6.0);
+            frame.line(blade.path.a, blade.path.b, rail);
+        }
+    }
+
+    /// Chemin conseillé jusqu'au prochain checkpoint, si le joueur bloque.
+    fn guide(&self) -> Option<&[Vec3]> {
+        let on = self.settings.show_hints && self.section_deaths >= GUIDE_AFTER;
+        let section = self.level.route.get(self.run.checkpoint).filter(|r| on && !r.is_empty())?;
+        Some(section)
+    }
+
+    fn draw_guide(&self, frame: &mut Frame, t: f32) {
+        let Some(points) = self.guide() else { return };
+        let gold = Color::hex(0xffc85a);
+        let mut from = self.level.checkpoints[self.run.checkpoint].0;
+        let mut walked = 0.0;
+        for &to in points {
+            // Une lueur tous les deux mètres, parcourues par une vague de lumière
+            let length = from.distance(to);
+            let count = (length / 2.0).ceil().max(1.0) as usize;
+            for i in 0..count {
+                let k = i as f32 / count as f32;
+                let wave = ((walked + length * k) * 0.35 - t * 5.0).sin().max(0.0);
+                let at = from.lerp(to, k) + Vec3::Y * 0.9;
+                let tr = Mat4::from_translation(at) * Mat4::from_scale(Vec3::splat(0.05 + 0.07 * wave));
+                frame.draw_emissive(self.meshes.flash, tr, gold, 0.6 + 0.4 * wave);
+            }
+            walked += length;
+            from = to;
+        }
+    }
+
+    /// Fantôme du record, effacé quand il gêne la vue.
+    fn draw_ghost(&self, frame: &mut Frame, t: f32) {
+        if !self.settings.show_ghost || !self.run.running {
+            return;
+        }
+        let Some((at, dir)) = self.ghost.at(self.run.time) else { return };
+        let away = at.distance(self.player.position);
+        if away < 2.0 {
+            return;
+        }
+        let yaw = if dir.x.abs() + dir.z.abs() > 0.05 { (-dir.x).atan2(-dir.z) } else { 0.0 };
+        let glow = 0.55 + 0.1 * (t * 5.0).sin();
+        let size = Vec3::splat(((away - 2.0) / 1.5).clamp(0.2, 1.0));
+        let tr = Mat4::from_scale_rotation_translation(size, Quat::from_rotation_y(yaw), at);
+        frame.draw_emissive(self.trap_meshes.specter, tr, Color::WHITE, glow);
+        frame.point_light(at + Vec3::Y, Color::hex(0x6ad0ff), 1.0, 5.0);
+    }
 
     /// Dessine les ennemis, leurs projectiles et les âmes à ramasser.
     fn draw_horde(&self, frame: &mut Frame, t: f32) {
@@ -673,7 +799,7 @@ impl FpsGame {
                 }
                 self.testing = false;
                 if matches!(self.mode, Mode::Custom(_)) {
-                    self.start(Mode::Arena); // on ne laisse pas un test en cours derrière le menu
+                    self.start(ctx, Mode::Arena); // on ne laisse pas un test en cours derrière le menu
                 }
                 self.menu.open();
                 self.menu.open_maps();
@@ -704,24 +830,30 @@ impl FpsGame {
     }
 
     /// Recommence le mode en cours.
-    fn restart(&mut self) {
+    fn restart(&mut self, ctx: &mut Context) {
         match self.mode.clone() {
             Mode::Custom(_) => {
                 if let Some(map) = self.custom_map.clone() {
                     self.start_custom(map, self.testing);
                 }
             }
-            mode => self.start(mode),
+            mode => self.start(ctx, mode),
         }
     }
 
     /// Remet le niveau actif à zéro (cibles, joueur, chrono).
     fn reset(&mut self) {
         self.records = match &self.mode {
-            Mode::Challenge => Records::load(),
+            Mode::Station(i) => STATIONS[*i].records(),
             Mode::Custom(file) => Records::load_map(file),
             Mode::Arena | Mode::Horde => Records::default(),
         };
+        self.ghost = if self.mode.timed() { Ghost::load(&self.records) } else { Ghost::default() };
+        self.ghost_run = Ghost::default();
+        self.locked = false;
+        self.section_deaths = 0;
+        self.traps = TrapState::new(&self.level.traps);
+        self.level.traps.place_movers(&mut self.world, 0.0);
         let horde = self.mode == Mode::Horde;
         for i in 0..self.targets.len() {
             if let Some(id) = self.targets[i].collider.take() {
@@ -779,12 +911,15 @@ impl FpsGame {
             } else {
                 let rank = self.records.submit(t, self.run.deaths, &self.run.splits);
                 self.records.save();
-                if self.mode == Mode::Challenge {
-                    self.challenge_records = Records::load();
+                if rank == Some(0) {
+                    self.ghost_run.save(&self.records);
+                }
+                if let Mode::Station(i) = self.mode {
+                    self.station_records[i] = STATIONS[i].records();
                 }
                 rank
             };
-            self.results = Some(Results { time: t, deaths: self.run.deaths, rank, previous_best });
+            self.results = Some(self.results_for(t, rank, previous_best));
             let s = self.sfx.confirm_big.clone();
             self.sound_ui(s, 0.9);
             if rank == Some(0) {
@@ -795,6 +930,17 @@ impl FpsGame {
             let s = self.sfx.glass.clone();
             self.sound_ui(s, 0.6);
         }
+    }
+
+    fn results_for(&self, time: f32, rank: Option<usize>, previous_best: Option<f32>) -> Results {
+        let (medal, next_medal, has_next) = match self.mode {
+            Mode::Station(i) => {
+                let medal = STATIONS[i].medal(time);
+                (medal, STATIONS[i].next_medal(medal), i + 1 < STATIONS.len())
+            }
+            _ => (None, None, false),
+        };
+        Results { time, deaths: self.run.deaths, rank, previous_best, medal, next_medal, has_next }
     }
 
     /// Astuce de la zone où se trouve le joueur, avec le nom des touches.
@@ -1214,9 +1360,27 @@ impl FpsGame {
             Some(b) => format!("Record {}", format_time(b)),
             None => "Pas encore de record".to_string(),
         };
-        for (i, line) in [line1, line2].iter().enumerate() {
+        let mut lines = vec![(line1, Color::WHITE), (line2, Color::WHITE)];
+        if let Mode::Station(i) = self.mode {
+            // Médaille encore possible avec le temps en cours
+            let (medal, at) = match STATIONS[i].medal(self.run.time) {
+                Some(m) => (m, STATIONS[i].medals[m as usize]),
+                None => (Medal::Bronze, STATIONS[i].medals[0]),
+            };
+            let late = self.run.time > at;
+            let text = if late { "Aucune medaille".to_string() } else { format!("{} : {}", medal.name(), format_time(at)) };
+            lines.push((text, if late { bone.with_alpha(0.6) } else { medal.color() }));
+        }
+        for (i, (line, color)) in lines.iter().enumerate() {
             let w = Frame::text_width(line, font);
-            frame.text_shadowed(screen.x - w - 14.0 * k, (12.0 + i as f32 * 16.0) * k, font, Color::WHITE, line);
+            frame.text_shadowed(screen.x - w - 14.0 * k, (12.0 + i as f32 * 16.0) * k, font, *color, line);
+        }
+        if self.locked {
+            let msg = "Checkpoint verrouille : il reste une cible. Laisse-toi tomber pour y retourner.";
+            let w = Frame::text_width(msg, font);
+            let y = screen.y * 0.62;
+            frame.ui_rect(cx - w * 0.5 - 12.0 * k, y - 8.0 * k, w + 24.0 * k, 30.0 * k, Color::hex(0x3a0808).with_alpha(0.85));
+            frame.text_shadowed(cx - w * 0.5, y, font, gold, msg);
         }
 
         // Dernier split
@@ -1263,6 +1427,15 @@ impl Game for FpsGame {
         if std::env::var_os("FASTFPS_SCREENSHOT").is_some() {
             settings.fullscreen = false; // captures de test en fenêtre (non sauvegardé)
         }
+        // Essais : `FASTFPS_SET="shadows=0;msaa=1"` remplace des réglages sans les enregistrer.
+        for pair in std::env::var("FASTFPS_SET").unwrap_or_default().split(';') {
+            if let Some((key, value)) = pair.split_once('=') {
+                settings.set(key.trim(), value.trim());
+            }
+        }
+        if std::env::var_os("FASTFPS_BENCH").is_some() {
+            (settings.vsync, settings.fps_limit) = (false, 0);
+        }
         apply_settings(ctx, &mut settings);
 
         let mut world = CollisionWorld::new();
@@ -1284,17 +1457,11 @@ impl Game for FpsGame {
         };
 
         let targets = make_targets(&level);
-
-        // Le défi est construit dès le départ et rangé de côté.
-        let stash = {
-            let mut world = CollisionWorld::new();
-            let level = challenge::build(Some(ctx), &mut world);
-            let targets = make_targets(&level);
-            Stage { world, level, targets }
-        };
+        let (plate, slab) = models::trap_blocks();
+        let (blade, blade_edge) = models::saw_blade();
 
         let mut player = CharacterController::new(level.spawn);
-        player.settings.sprint_speed = 10.5;
+        player.settings.sprint_speed = SPRINT_SPEED;
 
         let auto_screenshot = std::env::var("FASTFPS_SCREENSHOT")
             .ok()
@@ -1320,15 +1487,27 @@ impl Game for FpsGame {
         );
         let mut game = Self {
             mode: Mode::Arena,
-            stash: vec![(Mode::Challenge, stash)],
+            stash: Vec::new(),
             kit,
             editor: None,
             testing: false,
             custom_map: None,
-            challenge_records: Records::load(),
+            station_records: STATIONS.iter().map(|s| s.records()).collect(),
             records: Records::default(),
             run: Run::default(),
             results: None,
+            ghost: Ghost::default(),
+            ghost_run: Ghost::default(),
+            locked: false,
+            section_deaths: 0,
+            traps: TrapState::new(&level.traps),
+            trap_meshes: TrapMeshes {
+                plate: ctx.create_mesh(&plate),
+                slab: ctx.create_mesh(&slab),
+                blade: ctx.create_mesh(&models::dress(blade, models::STEEL)),
+                blade_edge: ctx.create_mesh(&models::dress(blade_edge, models::SMOOTH)),
+                specter: ctx.create_mesh(&models::dress(models::specter(), models::SMOOTH)),
+            },
             death_flash: 0.0,
             world,
             meshes,
@@ -1336,6 +1515,7 @@ impl Game for FpsGame {
             camera: Camera { position: player.eye_position(), ..Camera::default() },
             player,
             level,
+            scene_changed: true,
             targets,
             tracers: Vec::new(),
             particles: Vec::new(),
@@ -1385,6 +1565,7 @@ impl Game for FpsGame {
             toasts: problems.into_iter().map(|p| (p, TOAST_TIME)).collect(),
             auto_screenshot,
             screenshot_taken: false,
+            bench: std::env::var_os("FASTFPS_BENCH").map(|_| Vec::new()),
         };
         for i in 0..game.targets.len() {
             game.spawn_target(i);
@@ -1393,15 +1574,47 @@ impl Game for FpsGame {
         // Tests : FASTFPS_VIEW=challenge[@x,z,yaw,pitch] | records | results
         let view = game.auto_screenshot.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
         if view.starts_with("challenge") {
-            game.start(Mode::Challenge);
+            game.start(ctx, Mode::Station(0));
         }
         if view == "records" {
             game.menu.screen = Screen::Records;
             game.menu.started = false;
         }
         if view == "results" {
-            game.start(Mode::Challenge);
-            game.results = Some(Results { time: 83.42, deaths: 2, rank: Some(0), previous_best: Some(91.1) });
+            game.start(ctx, Mode::Station(0));
+            game.run.deaths = 2;
+            game.results = Some(game.results_for(83.42, Some(0), Some(91.1)));
+        }
+        if view == "stations" {
+            game.menu.screen = Screen::Stations;
+        }
+        // station:N            → départ de la station N (0..=5)
+        // station:N:C[,yaw,pitch[,recul,hauteur[,morts,fantôme]]] → vue depuis le checkpoint C
+        if let Some(rest) = view.strip_prefix("station:") {
+            let (n, at) = rest.split_once(':').unwrap_or((rest, ""));
+            let n = n.parse().unwrap_or(0usize).min(STATIONS.len() - 1);
+            game.start(ctx, Mode::Station(n));
+            let v: Vec<f32> = at.split(',').filter_map(|v| v.parse().ok()).collect();
+            if let Some((at, _)) = v.first().and_then(|c| game.level.checkpoints.get(*c as usize)) {
+                let get = |i: usize| v.get(i).copied().unwrap_or(0.0);
+                game.camera.yaw = get(1).to_radians();
+                game.camera.pitch = get(2).to_radians();
+                game.player.teleport(*at - game.camera.flat_forward() * get(3) + Vec3::Y * get(4));
+                game.run.checkpoint = v[0] as usize;
+                game.section_deaths = get(5) as u32;
+                if get(6) > 0.0 {
+                    // Faux fantôme arrêté devant le joueur
+                    let at = game.player.position + game.camera.flat_forward() * get(6);
+                    game.ghost = Ghost { points: vec![at; 600] };
+                    game.run.running = true;
+                }
+                for i in 0..(v[0] as usize).min(game.targets.len()) {
+                    if let Some(id) = game.targets[i].collider.take() {
+                        game.world.remove(id);
+                    }
+                    game.targets[i].respawn_in = f32::INFINITY;
+                }
+            }
         }
         if view == "maps" {
             game.menu.open_maps();
@@ -1415,7 +1628,7 @@ impl Game for FpsGame {
         if let Some(rest) = view.strip_prefix("horde") {
             // horde      → vague 1 lancée tout de suite
             // horde:over → écran de fin de partie
-            game.start(Mode::Horde);
+            game.start(ctx, Mode::Horde);
             game.horde.countdown = 0.05;
             if rest == ":show" {
                 // Un exemplaire de chaque démon face à la caméra
@@ -1472,6 +1685,14 @@ impl Game for FpsGame {
         // Capture automatique (tests du rendu sans jouer).
         if let Some((path, _)) = &self.auto_screenshot {
             let t = ctx.time().elapsed();
+            if let Some(samples) = &mut self.bench {
+                if t > 2.0 && !self.screenshot_taken {
+                    samples.push((dt * 1000.0, ctx.render_stats().cpu_ms));
+                } else if self.screenshot_taken && !samples.is_empty() {
+                    let _ = std::fs::write(format!("{path}.txt"), bench_report(samples, &ctx.render_stats()));
+                    samples.clear();
+                }
+            }
             let at: f32 = std::env::var("FASTFPS_SHOT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(2.5);
             if t >= at && !self.screenshot_taken {
                 ctx.screenshot(path.clone());
@@ -1539,7 +1760,7 @@ impl Game for FpsGame {
                 ctx.set_cursor_grab(false);
             }
             if self.settings.pressed(ctx.input(), Action::Restart) {
-                self.restart();
+                self.restart(ctx);
                 ctx.set_cursor_grab(true);
             } else if ctx.input().key_pressed(KeyCode::Escape) {
                 self.horde_over = None;
@@ -1555,7 +1776,7 @@ impl Game for FpsGame {
                 ctx.set_cursor_grab(false);
             }
             if self.settings.pressed(ctx.input(), Action::Restart) {
-                self.restart();
+                self.restart(ctx);
                 ctx.set_cursor_grab(true);
             } else if ctx.input().key_pressed(KeyCode::Escape) {
                 self.close_results();
@@ -1585,7 +1806,7 @@ impl Game for FpsGame {
 
         // Recommencer instantanément
         if (self.mode.timed() || self.mode == Mode::Horde) && self.settings.pressed(ctx.input(), Action::Restart) {
-            self.restart();
+            self.restart(ctx);
             return;
         }
 
@@ -1677,7 +1898,11 @@ impl Game for FpsGame {
                 || (self.settings.down(input, Action::Jump) && self.player.is_grounded()),
             crouch: self.settings.down(input, Action::Crouch),
         };
-        let ev = self.player.update(&self.world, move_input, dt);
+        self.level.traps.place_movers(&mut self.world, self.traps.clock + dt);
+        let (ev, trap) = self.traps.step(&self.level, &mut self.world, &mut self.player, move_input, dt);
+        if self.run.running {
+            self.ghost_run.record(self.run.time, self.player.position);
+        }
         if ev.any_jump() {
             self.jump_buffer = 0.0;
         }
@@ -1694,32 +1919,43 @@ impl Game for FpsGame {
         }
         self.movement_sounds(&ev, dt);
 
-        // Tremplins
-        let feet = self.player.position;
-        let mut launched = false;
-        for pad in &self.level.pads {
-            let d = Vec3::new(feet.x - pad.position.x, 0.0, feet.z - pad.position.z).length();
-            if d < pad.radius && (feet.y - pad.position.y).abs() < 0.45 && self.player.velocity.y <= 1.0 {
-                let v = self.player.velocity;
-                self.player.launch(Vec3::new(v.x * 0.6 + pad.launch.x, pad.launch.y, v.z * 0.6 + pad.launch.z));
-                self.fov_kick = 10.0;
-                launched = true;
-            }
-        }
-        if launched {
+        // Mécanismes : tremplins, âmes, dalles
+        if trap.launched {
+            self.fov_kick = 10.0;
             let s = self.sfx.force[2].clone();
             self.sound(s, 0.55, 0.7);
             let s = self.sfx.any(|s| &s.thruster);
             self.sound(s, 0.35, 0.8);
         }
+        if let Some(at) = trap.soul {
+            self.dash_charges = DASH_CHARGES;
+            self.flash_cooldown = 0.0;
+            self.fov_kick = self.fov_kick.max(6.0);
+            self.burst(at, Vec3::Y, 22, SOUL_COLOR, 5.0, -1.0);
+            let s = self.sfx.glass.clone();
+            let p = self.sfx.vary(1.2);
+            self.sound(s, 0.6, p);
+        }
+        if trap.cracked {
+            let at = self.player.position;
+            self.burst(at, Vec3::NEG_Y, 8, Color::hex(0x8a7a6a), 3.0, 16.0);
+            let s = self.sfx.any(|s| &s.impact);
+            self.sound(s, 0.5, 0.55);
+        }
 
         // Checkpoints : le dernier touché devient le point de réapparition
         let feet = self.player.position;
         let mut reached = false;
+        self.locked = false;
         for (i, (cp, _)) in self.level.checkpoints.iter().enumerate() {
             let close = Vec3::new(feet.x - cp.x, 0.0, feet.z - cp.z).length() < 3.0 && (feet.y - cp.y).abs() < 2.5;
-            if close && i != self.run.checkpoint {
+            // Une cible oubliée ? Le checkpoint reste éteint : tomber ramène à la section.
+            let needed = self.level.gates.get(i).map_or(0, |n| *n);
+            if close && self.targets.iter().take(needed).any(|t| t.collider.is_some()) {
+                self.locked = true;
+            } else if close && i != self.run.checkpoint {
                 self.run.checkpoint = i;
+                self.section_deaths = 0;
                 self.screen_flash = self.screen_flash.max(0.06);
                 reached = i > 0;
             }
@@ -1729,11 +1965,8 @@ impl Game for FpsGame {
             self.sound_ui(s, 0.55);
         }
 
-        // Chute dans le vide ou contact avec la lave
-        let r = self.player.radius;
-        let body = Aabb::new(feet - vec3(r, 0.0, r), feet + vec3(r, self.player.current_height(), r));
-        let in_lava = self.level.kill_boxes.iter().any(|b| b.intersects(&body));
-        if self.player.position.y < self.level.kill_y || in_lava {
+        // Chute dans le vide, contact avec la lave ou une lame
+        if trap.killed {
             let respawn = if self.mode.timed() {
                 self.level.checkpoints.get(self.run.checkpoint).map_or(self.level.spawn, |c| c.0)
             } else {
@@ -1741,8 +1974,14 @@ impl Game for FpsGame {
             };
             self.player.teleport(respawn);
             self.dash_charges = DASH_CHARGES;
+            self.flash_cooldown = 0.0;
+            self.traps.respawn();
             if self.mode.timed() {
                 self.run.deaths += 1;
+                self.section_deaths += 1;
+                if self.section_deaths == GUIDE_AFTER && self.guide().is_some() {
+                    self.toasts.push(("Des lueurs montrent le chemin.".to_string(), TOAST_TIME));
+                }
                 self.death_flash = 0.35;
             }
             let s = self.sfx.boom[1].clone();
@@ -1863,8 +2102,9 @@ impl FpsGame {
 
         let (_, far, fog) = VIEW_DISTANCES[s.view_distance.min(VIEW_DISTANCES.len() - 1)];
         self.camera.far = far;
-        frame.environment = eclipse_environment();
-        frame.environment.fog_density = fog * 1.3;
+        let mood = if self.editing() { Mood::Lava } else { self.level.mood };
+        frame.environment = mood.environment();
+        frame.environment.fog_density *= fog / 0.007;
         frame.camera = self.camera;
         let t = ctx.time().elapsed();
         let (listen_pos, listen_right) = (self.camera.position, self.camera.right());
@@ -1894,9 +2134,16 @@ impl FpsGame {
         let s = &self.settings;
 
         // --- Monde ---
-        for p in self.level.props.iter().filter(|p| p.detail <= s.detail) {
-            frame.draw_emissive(p.mesh, p.transform, p.tint, p.emissive);
+        if std::mem::take(&mut self.scene_changed) {
+            ctx.set_static_scene(self.level.props.iter().map(|p| StaticProp {
+                mesh: p.mesh,
+                transform: p.transform,
+                tint: p.tint,
+                emissive: p.emissive,
+                detail: p.detail as u8,
+            }));
         }
+        frame.draw_static_scene(s.detail as u8);
 
         // Braseros : flammes qui vacillent + lumière
         for (i, &pos) in self.level.braziers.iter().enumerate() {
@@ -1929,6 +2176,9 @@ impl FpsGame {
             frame.draw_emissive(self.level.pad_glow, Mat4::from_translation(pad.position - Vec3::Y * 0.25), Color::hex(0xff3a1a), 0.6 + glow * 0.4);
             frame.point_light(pad.position + Vec3::Y * 0.6, Color::hex(0xff3a1a), 1.2 + glow, 7.0);
         }
+        self.draw_traps(frame, ctx.time().alpha(), ctx.time().fixed_delta(), t);
+        self.draw_ghost(frame, t);
+        self.draw_guide(frame, t);
         // Cibles : des yeux qui fixent le joueur
         for target in self.targets.iter().filter(|t| t.collider.is_some()) {
             let to_cam = (self.camera.position - target.position).normalize_or_zero();
@@ -2034,7 +2284,7 @@ impl FpsGame {
                 &restart_key,
             );
             if restart {
-                self.restart();
+                self.restart(ctx);
                 ctx.set_cursor_grab(true);
             } else if to_menu {
                 self.horde_over = None;
@@ -2045,15 +2295,24 @@ impl FpsGame {
         if let Some(results) = self.results {
             self.draw_hud(ctx, frame);
             let restart_key = bind_label(ctx.input(), self.settings.bind(Action::Restart));
-            let (restart, to_menu) = self.menu.draw_results(ctx.input(), frame, &results, &self.records, &restart_key);
-            if restart {
-                self.restart();
-                ctx.set_cursor_grab(true);
-            } else if to_menu {
-                self.close_results();
-                if self.testing {
-                    self.back_to_editor(ctx);
+            match self.menu.draw_results(ctx.input(), frame, &results, &self.records, &restart_key) {
+                Some(ResultChoice::Restart) => {
+                    self.restart(ctx);
+                    ctx.set_cursor_grab(true);
                 }
+                Some(ResultChoice::Next) => {
+                    if let Mode::Station(i) = self.mode {
+                        self.start(ctx, Mode::Station((i + 1).min(STATIONS.len() - 1)));
+                        ctx.set_cursor_grab(true);
+                    }
+                }
+                Some(ResultChoice::Menu) => {
+                    self.close_results();
+                    if self.testing {
+                        self.back_to_editor(ctx);
+                    }
+                }
+                None => {}
             }
             return;
         }
@@ -2068,11 +2327,6 @@ impl FpsGame {
             }
             return;
         }
-        let challenge_targets = if self.mode == Mode::Challenge {
-            self.targets.len()
-        } else {
-            self.stash.iter().find(|(m, _)| *m == Mode::Challenge).map_or(8, |(_, s)| s.targets.len())
-        };
         let info = MenuInfo {
             perf: PerfInfo {
                 fps: ctx.time().fps(),
@@ -2080,10 +2334,9 @@ impl FpsGame {
                 stats: ctx.render_stats(),
                 msaa_options: ctx.supported_msaa(),
             },
-            records: &self.challenge_records,
-            in_challenge: self.mode == Mode::Challenge,
+            records: &self.station_records,
+            station: if let Mode::Station(i) = self.mode { Some(i) } else { None },
             in_horde: self.mode == Mode::Horde,
-            challenge_targets,
             horde_best: (self.horde_records.best_wave, self.horde_records.best_score, self.horde_records.best_kills),
         };
         let result = self.menu.draw(ctx.input(), frame, &mut self.settings, &info);
@@ -2091,7 +2344,7 @@ impl FpsGame {
             apply_settings(ctx, &mut self.settings);
         }
         if result.start_horde {
-            self.start(Mode::Horde);
+            self.start(ctx, Mode::Horde);
             ctx.set_cursor_grab(true);
         }
         if result.resume {
@@ -2099,8 +2352,9 @@ impl FpsGame {
             self.menu.started = true;
             ctx.set_cursor_grab(true);
         }
-        if result.start_challenge || result.start_arena {
-            self.start(if result.start_challenge { Mode::Challenge } else { Mode::Arena });
+        let wanted = if result.start_arena { Some(Mode::Arena) } else { result.start_station.map(Mode::Station) };
+        if let Some(mode) = wanted {
+            self.start(ctx, mode);
             ctx.set_cursor_grab(true);
         }
         if let Some(file) = result.play_map {
@@ -2117,6 +2371,19 @@ impl FpsGame {
             ctx.quit();
         }
     }
+}
+
+/// Résumé d'une mesure `FASTFPS_BENCH`.
+fn bench_report(samples: &mut [(f32, f32)], s: &RenderStats) -> String {
+    let n = samples.len().max(1) as f32;
+    let cpu = samples.iter().map(|x| x.1).sum::<f32>() / n;
+    let frame = samples.iter().map(|x| x.0).sum::<f32>() / n;
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let p99 = samples.get(samples.len() * 99 / 100).map_or(0.0, |x| x.0);
+    format!(
+        "{:.0} FPS | image {frame:.2} ms (99e centile {p99:.2}) | CPU {cpu:.2} ms | {} appels | {} instances | {} triangles\n",
+        1000.0 / frame, s.draw_calls, s.instances, s.triangles
+    )
 }
 
 fn main() {
@@ -2149,6 +2416,7 @@ fn main() {
         screenshot_dir: Some(data_dir().join("captures")),
         fullscreen,
         monitor,
+        focused: std::env::var_os("FASTFPS_SCREENSHOT").is_none(), // une capture ne vole pas le clavier
         ..Default::default()
     };
     if let Err(e) = fastfps_engine::app::run::<FpsGame>(config) {

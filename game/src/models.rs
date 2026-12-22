@@ -20,9 +20,51 @@ pub mod pal {
     pub const LEATHER: u32 = 0x5a3624;
     pub const BONE: u32 = 0xcfc2a0;
     pub const BLOOD: u32 = 0x8a1410;
-    pub const EMBER: u32 = 0xff5a1f;
     pub const LAVA: u32 = 0xff4a12;
     pub const RUNE: u32 = 0xff2a10;
+}
+
+/// Matière de chaque couleur de la palette.
+const SURFACES: &[(u32, Surface)] = &[
+    (pal::STONE, MASONRY),
+    (pal::STONE_DARK, MASONRY),
+    (pal::STONE_LIGHT, MASONRY),
+    (pal::OBSIDIAN, Surface::new(0.3, 0.0, Texture::Rock)),
+    (pal::IRON, STEEL),
+    (pal::IRON_DARK, STEEL),
+    (0x6a6672, STEEL),
+    (0x45424c, STEEL),
+    (0x5a5860, STEEL),
+    (pal::RUST, Surface::new(0.8, 0.4, Texture::Metal)),
+    (pal::BRASS, Surface::new(0.32, 1.0, Texture::Metal)),
+    (pal::WOOD_DARK, ORGANIC),
+    (pal::LEATHER, Surface::new(0.6, 0.0, Texture::Organic)),
+    (pal::BONE, Surface::new(0.55, 0.0, Texture::Organic)),
+    (0x2a1f1a, ORGANIC), // écorce
+    (pal::LAVA, Surface::new(1.0, 0.0, Texture::Lava)),
+    (pal::RUNE, SMOOTH),
+    (0xffffff, SMOOTH),
+];
+
+pub const MASONRY: Surface = Surface::new(0.82, 0.0, Texture::Masonry);
+pub const STEEL: Surface = Surface::new(0.42, 0.85, Texture::Metal);
+pub const ORGANIC: Surface = Surface::new(0.75, 0.0, Texture::Organic);
+/// Chair humide des démons.
+pub const FLESH: Surface = Surface::new(0.45, 0.0, Texture::Organic);
+pub const SMOOTH: Surface = Surface::new(0.7, 0.0, Texture::Smooth);
+
+/// Donne leur matière aux faces qui n'en ont pas encore, d'après leur couleur ;
+/// celles dont la couleur n'est pas dans la palette reçoivent `other`.
+pub fn dress(mut data: MeshData, other: Surface) -> MeshData {
+    let plain = Surface::default().pack();
+    let known: Vec<([f32; 3], [u8; 4])> = SURFACES.iter().map(|(hex, s)| (c(*hex).rgb(), s.pack())).collect();
+    for v in &mut data.vertices {
+        if v.surface == plain {
+            let same = |a: [f32; 3]| a.iter().zip(v.color).all(|(x, y)| (x - y).abs() < 1e-4);
+            v.surface = known.iter().find(|(color, _)| same(*color)).map_or(other.pack(), |(_, s)| *s);
+        }
+    }
+    data
 }
 
 fn c(hex: u32) -> Color {
@@ -282,8 +324,19 @@ pub fn brazier() -> MeshData {
 /// Flamme (deux cônes), base à l'origine.
 pub fn flame() -> MeshData {
     let mut b = MeshBuilder::new();
-    b.append(&MeshData::cone(0.45, 1.0, 5, c(pal::EMBER)), Mat4::IDENTITY);
-    b.append(&MeshData::cone(0.25, 0.75, 5, c(0xffc04a)), Mat4::from_rotation_y(0.6));
+    // Langues de feu autour d'un cœur clair : du rouge à la base vers le jaune
+    let tongues = [
+        (0.0f32, 0.0f32, 0.30, 0.95, 0xffb040),
+        (0.16, 0.05, 0.20, 0.62, 0xff7a20),
+        (-0.13, 0.12, 0.19, 0.70, 0xff8a28),
+        (0.02, -0.17, 0.21, 0.55, 0xff5a14),
+        (-0.10, -0.08, 0.16, 0.80, 0xff9a30),
+    ];
+    for (i, (x, z, r, h, color)) in tongues.into_iter().enumerate() {
+        let lean = Quat::from_rotation_z(-x * 0.9) * Quat::from_rotation_x(z * 0.9);
+        let tongue = MeshData::cone(r, h, 6, c(color)).jittered(0.035, 7 + i as u32);
+        b.append(&tongue, Mat4::from_rotation_translation(lean, vec3(x, 0.0, z)));
+    }
     b.build()
 }
 
@@ -560,6 +613,45 @@ pub fn brute_eyes() -> MeshData {
         b.append(&MeshData::cuboid(vec3(0.1, 0.05, 0.05), c(0xff5a1f)), Mat4::from_translation(vec3(x, 2.4, -0.64)));
     }
     b.build()
+}
+
+/// Lame circulaire de rayon 1, d'axe Z : acier et dents. Renvoie (acier, tranchant incandescent).
+pub fn saw_blade() -> (MeshData, MeshData) {
+    let flat = Mat4::from_rotation_x(FRAC_PI_2);
+    let (mut body, mut edge) = (MeshBuilder::new(), MeshBuilder::new());
+    body.append(&MeshData::cylinder(0.80, 0.09, 24, c(pal::IRON)), flat * Mat4::from_translation(Vec3::Y * -0.045));
+    body.append(&MeshData::cylinder(0.26, 0.24, 8, c(pal::BRASS)), flat * Mat4::from_translation(Vec3::Y * -0.12));
+    edge.append(&MeshData::cylinder(0.84, 0.05, 24, c(0xff3a18)), flat * Mat4::from_translation(Vec3::Y * -0.025));
+    for i in 0..14 {
+        let a = i as f32 / 14.0 * std::f32::consts::TAU;
+        let out = vec3(a.cos(), a.sin(), 0.0);
+        // Dents couchées dans le sens de rotation
+        let tip = (out + vec3(-a.sin(), a.cos(), 0.0) * 0.7).normalize();
+        let rot = Quat::from_rotation_arc(Vec3::Y, tip);
+        let t = Mat4::from_scale_rotation_translation(vec3(1.0, 1.0, 1.0), rot, out * 0.76);
+        body.append(&MeshData::cone(0.11, 0.30, 4, c(pal::IRON_DARK)), t);
+    }
+    (body.build(), edge.build())
+}
+
+/// Fantôme du record : une silhouette encapuchonnée, pieds à l'origine, face à -Z.
+pub fn specter() -> MeshData {
+    let mut b = MeshBuilder::new();
+    let veil = c(0x7ad8ff);
+    b.append(&MeshData::cone(0.42, 1.5, 7, veil).jittered(0.03, 3), Mat4::IDENTITY);
+    b.append(&MeshData::icosphere(0.2, 1, veil), Mat4::from_translation(vec3(0.0, 1.5, -0.02)));
+    b.append(&MeshData::cone(0.29, 0.5, 7, c(0x4aa8e0)), Mat4::from_translation(vec3(0.0, 1.5, 0.05)));
+    for x in [-0.07, 0.07] {
+        b.append(&MeshData::cuboid(vec3(0.05, 0.03, 0.04), Color::WHITE), Mat4::from_translation(vec3(x, 1.52, -0.2)));
+    }
+    b.build()
+}
+
+/// Pavé unité d'une plateforme mobile (acier) et d'une dalle fragile (pierre fendue).
+pub fn trap_blocks() -> (MeshData, MeshData) {
+    let steel = dress(MeshData::cuboid(Vec3::ONE, c(pal::IRON)), STEEL);
+    let stone = MeshData::cuboid(Vec3::ONE, c(0x8a7a6a)).with_surface(MASONRY);
+    (steel, stone)
 }
 
 /// Âme qui soigne (orbe + couronne de pointes).

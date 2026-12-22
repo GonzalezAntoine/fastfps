@@ -26,6 +26,8 @@ pub struct MoveSettings {
     pub ground_accel: f32,
     /// Contrôle en l'air.
     pub air_accel: f32,
+    /// Zigzaguer en l'air n'accélère pas au-delà (l'élan déjà acquis est gardé).
+    pub air_speed_cap: f32,
     pub friction: f32,
     /// Vitesse sous laquelle la friction s'applique « en entier » (arrêt net).
     pub stop_speed: f32,
@@ -46,6 +48,8 @@ pub struct MoveSettings {
     pub slide_min_speed: f32,
     /// Vitesse ajoutée au début d'une glissade.
     pub slide_boost: f32,
+    /// Le coup de boost ne fait pas dépasser cette vitesse (une pente, si).
+    pub slide_boost_max: f32,
     pub slide_friction: f32,
     /// Délai minimal entre deux boosts de glissade.
     pub slide_boost_cooldown: f32,
@@ -81,6 +85,7 @@ impl Default for MoveSettings {
             crouch_speed: 3.5,
             ground_accel: 12.0,
             air_accel: 2.5,
+            air_speed_cap: 13.0,
             friction: 7.0,
             stop_speed: 2.5,
             gravity: 22.0,
@@ -94,6 +99,7 @@ impl Default for MoveSettings {
             slide_enabled: true,
             slide_min_speed: 7.5,
             slide_boost: 3.5,
+            slide_boost_max: 16.0,
             slide_friction: 0.9,
             slide_boost_cooldown: 0.8,
 
@@ -164,6 +170,7 @@ struct Dash {
 }
 
 /// Joueur FPS.
+#[derive(Clone)]
 pub struct CharacterController {
     /// Position des **pieds**.
     pub position: Vec3,
@@ -305,6 +312,13 @@ impl CharacterController {
         self.wall_running = false;
     }
 
+    /// Rend le double saut, le wall jump et le wall run en plein vol.
+    pub fn refresh_air_moves(&mut self) {
+        self.air_jumps_left = self.settings.air_jumps;
+        self.last_wall_jump = None;
+        self.wall_run_lockout = None;
+    }
+
     /// Projette le personnage (tremplin, explosion…).
     pub fn launch(&mut self, velocity: Vec3) {
         self.velocity = velocity;
@@ -363,11 +377,9 @@ impl CharacterController {
     pub fn overlaps_at(&self, world: &CollisionWorld, feet: Vec3, height: f32) -> bool {
         let r = self.radius;
         let query = Aabb::new(feet - Vec3::splat(r), feet + Vec3::new(r, height + r, r));
-        let mut tris = Vec::new();
-        world.query_triangles(&query, &mut tris);
         let limit = (r - 0.02) * (r - 0.02);
-        tris.iter().any(|t| {
-            [r, height * 0.5, height - r]
+        !world.each_triangle(&query, |t| {
+            ![r, height * 0.5, height - r]
                 .iter()
                 .any(|&o| (feet + Vec3::Y * o - t.closest_point(feet + Vec3::Y * o)).length_squared() < limit)
         })
@@ -506,7 +518,13 @@ impl CharacterController {
                 }
                 accelerate(&mut self.velocity, wish, target_speed, s.ground_accel, dt);
             } else {
+                let cap = self.horizontal_speed().max(s.air_speed_cap);
                 accelerate(&mut self.velocity, wish, target_speed, s.air_accel, dt);
+                let speed = self.horizontal_speed();
+                if speed > cap {
+                    self.velocity.x *= cap / speed;
+                    self.velocity.z *= cap / speed;
+                }
             }
 
             // --- Sauts ---
@@ -604,7 +622,8 @@ impl CharacterController {
         ev.slide_started = true;
         if self.slide_cooldown <= 0.0 {
             let vh = Vec3::new(self.velocity.x, 0.0, self.velocity.z);
-            let boost = vh.normalize_or_zero() * self.settings.slide_boost;
+            let room = (self.settings.slide_boost_max - vh.length()).max(0.0);
+            let boost = vh.normalize_or_zero() * self.settings.slide_boost.min(room);
             self.velocity += boost;
             self.slide_cooldown = self.settings.slide_boost_cooldown;
         }
@@ -1011,6 +1030,23 @@ mod tests {
         let y0 = c.position.y;
         run(&mut c, &w, MoveInput { wish_dir: Vec3::NEG_Z, sprint: true, ..Default::default() }, 0.4);
         assert!(c.position.y > y0 - 0.8, "chute trop rapide : {} -> {}", y0, c.position.y);
+    }
+
+    #[test]
+    fn zigzaguer_en_l_air_n_accelere_pas_sans_limite() {
+        let world = CollisionWorld::new();
+        let mut c = CharacterController::new(Vec3::ZERO);
+        c.velocity = vec3(0.0, 0.0, -10.0);
+        for i in 0..600 {
+            let side = if (i / 6) % 2 == 0 { 1.0 } else { -1.0 };
+            let wish = glam::Quat::from_rotation_y(side * 1.05) * Vec3::NEG_Z;
+            c.update(&world, MoveInput { wish_dir: wish, sprint: true, ..Default::default() }, 1.0 / 60.0);
+        }
+        assert!(c.horizontal_speed() < 13.01, "{}", c.horizontal_speed());
+        // Un élan plus grand (pente, tremplin) n'est pas freiné
+        c.velocity = vec3(0.0, 0.0, -20.0);
+        c.update(&world, MoveInput { wish_dir: Vec3::NEG_Z, sprint: true, ..Default::default() }, 1.0 / 60.0);
+        assert!((c.horizontal_speed() - 20.0).abs() < 0.01);
     }
 
     #[test]

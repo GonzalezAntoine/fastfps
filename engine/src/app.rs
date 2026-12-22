@@ -19,7 +19,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use crate::audio::Audio;
 use crate::input::Input;
 use crate::mesh::MeshData;
-use crate::render::{Frame, MeshId, RenderStats, Renderer};
+use crate::render::{Frame, MeshId, Quality, RenderStats, Renderer, StaticProp};
 use crate::time::Time;
 
 /// Nombre max de pas fixes par image (évite la « spirale de la mort » si le jeu rame).
@@ -45,6 +45,8 @@ pub struct EngineConfig {
     pub fullscreen: bool,
     /// Écran où ouvrir la fenêtre : 1 = principal, 2 = le suivant… (`None` : choix du système).
     pub monitor: Option<usize>,
+    /// La fenêtre prend le focus à l'ouverture.
+    pub focused: bool,
 }
 
 impl Default for EngineConfig {
@@ -61,6 +63,7 @@ impl Default for EngineConfig {
             screenshot_dir: None,
             fullscreen: false,
             monitor: None,
+            focused: true,
         }
     }
 }
@@ -114,6 +117,17 @@ impl Context<'_> {
     /// Remplace le contenu d'un mesh existant.
     pub fn update_mesh(&mut self, id: MeshId, mesh: &MeshData) {
         self.renderer.update_mesh(id, mesh);
+    }
+
+    /// Remplace le décor fixe. Il reste sur place d'une image à l'autre : bien moins coûteux
+    /// que de redessiner chaque objet. L'afficher avec `Frame::draw_static_scene`.
+    pub fn set_static_scene(&mut self, props: impl IntoIterator<Item = StaticProp>) {
+        self.renderer.set_static_scene(props);
+    }
+
+    /// Règle les effets graphiques.
+    pub fn set_quality(&mut self, quality: Quality) {
+        self.renderer.set_quality(quality);
     }
 
     /// Capture (cache et bloque) la souris pour la vue FPS.
@@ -264,6 +278,8 @@ macro_rules! context {
 impl<G: Game> State<G> {
     fn tick(&mut self, config: &EngineConfig) {
         let dt = self.time.begin_frame();
+        let tick_start = Instant::now();
+        self.renderer.wait = Duration::ZERO;
         let (w, h) = self.renderer.size();
         self.frame.begin(Vec2::new(w as f32, h as f32), self.time.elapsed());
 
@@ -304,6 +320,8 @@ impl<G: Game> State<G> {
 
         self.game.render(&mut context!(self), &mut self.frame);
         self.renderer.render(&mut self.frame);
+        let busy = tick_start.elapsed().saturating_sub(self.renderer.wait);
+        self.renderer.cpu_ms = busy.as_secs_f32() * 1000.0;
         self.input.end_frame();
 
         if config.show_stats_in_title {
@@ -363,6 +381,7 @@ impl<G: Game> ApplicationHandler for App<G> {
             found
         });
         let mut attrs = Window::default_attributes()
+            .with_active(self.config.focused)
             .with_title(&self.config.title)
             .with_inner_size(LogicalSize::new(self.config.width, self.config.height))
             .with_fullscreen(self.config.fullscreen.then(|| Fullscreen::Borderless(monitor.clone())));

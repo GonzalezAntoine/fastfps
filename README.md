@@ -3,7 +3,7 @@
 Un petit moteur de jeu en Rust pensé pour les **FPS en low-poly**, avec une démo jouable.
 
 - `engine/` : le moteur (`fastfps-engine`) — wgpu + winit + glam
-- `game/` : le jeu (`fastfps`) : arène, défi chronométré, mode Horde, éditeur de cartes
+- `game/` : le jeu (`fastfps`) : arène, six parcours chronométrés (« Les Stations »), mode Horde, éditeur de cartes
 
 ## Prérequis (Windows)
 
@@ -61,7 +61,7 @@ Le menu affiche le vrai nom des touches (disposition AZERTY détectée automatiq
 
 Univers dark fantasy original : une cour de château en ruine sous un soleil noir.
 - **Ciel** : éclipse (disque noir + couronne incandescente), nuages qui tournent en spirale
-  autour du soleil, brouillard rouge sang — réglé dans `eclipse_environment()` (`game/src/main.rs`).
+  autour du soleil, éclairs lointains, brume basse. Chaque lieu a sa lumière : voir `Mood` (`game/src/level.rs`).
 - **Décor** : remparts crénelés, colonnes gothiques brisées, caisses cerclées de fer, autel,
   monolithes d'obsidienne, arbres morts, pieux, os, squelettes géants, épées colossales plantées
   dans les collines, bassins de lave, braseros — tout est dans `game/src/models.rs`.
@@ -86,9 +86,38 @@ des remparts. Chaque vague est plus nombreuse ; entre deux vagues, quelques seco
 - Score (points du démon × numéro de vague), records de vague / score / démons tués (`horde.cfg`).
 - **R** pour recommencer, écran de fin avec les records.
 
-## Défi chronométré : « Le Calvaire »
+## Les Stations : six parcours chronométrés
 
-Parcours de ruines flottantes au-dessus d'une mer de lave (menu **Défi : Le Calvaire**).
+Menu **Les Stations (parcours)**. Le but : détruire toutes les cibles, le plus vite possible.
+
+| Station | Difficulté | Ce qu'elle pousse à bout |
+|---|---|---|
+| 1. Le Calvaire | 1/6 | toutes les mécaniques, une par une |
+| 2. La Gorge | 3/6 | wall runs et wall jumps enchaînés, avec des lames sur les murs |
+| 3. Les Âmes | 4/6 | dash, flash et double saut en plein vide, rechargés par les âmes |
+| 4. L'Horloge | 4/6 | plateformes mobiles, dalles qui s'effondrent, lames : le rythme |
+| 5. L'Abîme | 5/6 | la vitesse : pentes en glissade, tunnel, tremplins, grands sauts |
+| 6. L'Ascension | 6/6 | tout à la fois, vers le haut |
+
+- **Âme** (orbe bleue) : rend le dash, le flash et le double saut ; revient après 3 s.
+- **Plateforme mobile** : elle transporte le joueur, et sauter garde son élan.
+- **Dalle fragile** : tient 0,55 s après le premier contact, revient 2,6 s plus tard.
+- **Lame** : mortelle ; sa ligne lumineuse montre son trajet.
+- **Checkpoint verrouillé** : s'il reste une cible dans la section, le brasero ne s'allume pas ;
+  se laisser tomber y ramène.
+- **Médailles** bronze, argent, or et éclipse, selon le temps.
+- **Fantôme** : la meilleure course est rejouée à côté du joueur (Paramètres > Graphismes).
+- **Guide** : après trois morts dans la même section, des lueurs montrent le chemin
+  (elles suivent le réglage « Astuces des parcours »).
+
+Les parcours sont décrits section par section dans `game/src/campaign.rs`, les mécanismes dans
+`game/src/traps.rs`. Un bot chercheur (`game/src/solver.rs`) explore chaque section avec la vraie
+physique et vérifie qu'elle est faisable, que chaque cible est visible depuis le chemin, et que la
+mécanique prévue est indispensable : sans elle, il ne doit pas trouver de passage.
+
+### « Le Calvaire »
+
+Parcours de ruines flottantes au-dessus d'une mer de lave.
 Le but : détruire les **8 cibles**, cachées dans des reliquaires visibles seulement depuis un
 endroit difficile d'accès (et l'arme a une portée limitée en défi). Chaque section exige une mécanique :
 
@@ -106,7 +135,7 @@ endroit difficile d'accès (et l'arme a une portée limitée en défi). Chaque s
 temps intermédiaire à chaque cible comparé au record (vert / rouge, doré = meilleur segment),
 checkpoints (braseros) et compteur de morts, **R** pour recommencer instantanément,
 écran de fin avec classement, et écran **Records** : top 10 daté, détail du record,
-temps idéal (somme des meilleurs segments). Sauvegardé dans `records.cfg`.
+temps idéal (somme des meilleurs segments). Sauvegardé dans `records.cfg` (`records_station_N.cfg` pour les suivantes).
 
 Le niveau est vérifié par des tests : des bots jouent chaque section avec la vraie physique
 (`cargo test -p fastfps`) — si une modification rend un passage impossible, un test échoue.
@@ -182,7 +211,7 @@ Les fichiers de `game/assets/models/` sont intégrés à l'exécutable à la com
 ## Mécaniques de déplacement
 
 - **Glissade** : en courant vite, appuie sur Accroupi → boost de vitesse, accélère dans les descentes.
-  Sauter pendant une glissade garde toute la vitesse.
+  Sauter pendant une glissade garde toute la vitesse. Le boost s'arrête à 16 m/s : au-delà, il faut une pente.
 - **Double saut** : un saut supplémentaire en l'air, qui permet aussi de changer de direction.
 - **Wall run** : saute contre un mur en courant le long → tu cours dessus (gravité réduite, ~1,6 s).
 - **Wall jump** : Sauter contre un mur repousse vers l'extérieur. Pas deux fois de suite sur le même
@@ -205,8 +234,10 @@ Menu **Paramètres** (sauvegardé dans `settings.cfg`) :
 - **Souris** : sensibilité, inversion de l'axe vertical, taille et couleur du réticule (avec aperçu) ;
 - **Touches** : réassignation de toutes les actions (clavier ou boutons de souris) ;
 - **Graphismes** : champ de vision, anti-aliasing (MSAA), distance d'affichage, détails du décor
-  (herbe, nuages), plein écran, arme, balancement de la vue, FOV dynamique, inclinaison en wall run ;
-- **Performances** : VSync, limite d'images par seconde, affichage des FPS et de la vitesse,
+  (herbe, nuages), plein écran, arme, balancement de la vue, FOV dynamique, inclinaison en wall run,
+  astuces et fantôme des parcours ;
+- **Performances** : VSync, limite d'images par seconde, qualité graphique (Bas, Moyen, Haut, Ultra),
+  ombres, échelle de rendu, occlusion ambiante, halo et rayons de lumière, affichage des FPS et de la vitesse,
   statistiques de rendu en direct ;
 - **Son** : volume général, effets, ambiance, interface, et coupure du son quand la fenêtre
   n'a pas le focus.
@@ -229,16 +260,16 @@ Menu **Crédits** : la liste complète (wgpu / winit / glam / gltf, cpal / lewto
 (`ctx.time().alpha()`) pour un affichage fluide quel que soit le taux d'images.
 
 **Rendu** (`render/`)
-- flat shading (normales par face), couleurs par sommet × teinte par objet ;
-- soleil + lumière ambiante hémisphérique (ciel/sol) + brouillard qui se fond dans l'horizon ;
-- ciel en dégradé avec disque solaire ;
-- **instanciation automatique** : tous les objets qui partagent un mesh sont dessinés en un seul appel ;
-- frustum culling, MSAA x4, rendu en sRGB ;
-- viewmodel (arme en main) rendu dans une seconde passe : il ne traverse jamais les murs ;
-- lignes 3D (debug, traçantes) et rectangles 2D (réticule, HUD) ;
-- capture d'écran en BMP ;
-- jusqu'à 24 lumières ponctuelles, ciel d'éclipse avec nuages procéduraux, étalonnage
-  (saturation, contraste, exposition), dégradés et vignette en interface ;
+- facettes low-poly et matières réalistes : rugosité, métal et relief (roche, maçonnerie, métal,
+  matière organique, lave) à partir de textures générées au démarrage, reflets GGX ;
+- **ombres** du soleil en trois cascades (16, 48 et 130 m) ; les lointaines sont redessinées une image sur deux ;
+- rendu **HDR** : occlusion ambiante, halo (bloom), rayons de lumière, étalonnage et courbe ACES ;
+- ciel d'éclipse avec nuages procéduraux ; brouillard et brume basse de la même couleur que l'horizon ;
+- **décor gardé en mémoire** (`Context::set_static_scene`) et trié une seule fois ; tous les meshes dans
+  un buffer commun ; instanciation automatique, tri par champ de vision et par taille à l'écran ;
+- MSAA x1 à x8 selon la carte, échelle de rendu réglable (l'interface reste nette) ;
+- arme en main dessinée dans sa propre tranche de profondeur : elle ne traverse jamais les murs ;
+- jusqu'à 24 lumières ponctuelles, lignes 3D, rectangles et dégradés 2D, capture d'écran en BMP ;
 - texte (police pixel intégrée) et widgets d'interface (`ui.rs` : boutons, curseurs, interrupteurs, listes) ;
 - VSync, MSAA et limite de FPS modifiables en jeu.
 
@@ -249,8 +280,8 @@ Menu **Crédits** : la liste complète (wgpu / winit / glam / gltf, cpal / lewto
 textures, émission, squelette figé dans sa pose.
 
 **Physique** (`physics.rs`)
-- `CollisionWorld` : colliders en triangles (le mesh visuel sert de collision), grille
-  d'accélération pour les gros meshes, colliders déplaçables, raycast avec donnée `user` ;
+- `CollisionWorld` : colliders en triangles (le mesh visuel sert de collision), arbres de boîtes (BVH)
+  à deux niveaux, colliders déplaçables, raycast avec donnée `user` ;
 - `CharacterController` (`character.rs`) : capsule, accélération et friction façon Quake,
   sprint, saut avec *coyote time*, double saut, accroupi, glissade, wall run, wall jump,
   escalade de rebords, dash, blink ; pentes praticables, collage au sol en descente.
@@ -290,12 +321,16 @@ fn main() {
 
 ## Pistes pour la suite
 
-Ombres (shadow map du soleil), animations des modèles, escaliers
-(step-up), musique, nouvelles armes, support manette.
+Animations des modèles, escaliers (step-up), musique, nouvelles armes, support manette,
+âmes, plateformes mobiles et lames dans l'éditeur de cartes.
 
 ## Captures automatiques (développement)
 
 `FASTFPS_SCREENSHOT=chemin.bmp` lance le jeu en fenêtre, prend une capture puis quitte.
 `FASTFPS_VIEW` choisit l'écran (`menu`, `settings:N`, `game`, `challenge`, `records`, `results`,
-`maps`, `credits`, `editor`, `horde`, `horde:show`, `horde:over`…) et `FASTFPS_SHOT_AT`
-le moment de la capture en secondes (2,5 par défaut).
+`maps`, `credits`, `editor`, `horde`, `horde:show`, `horde:over`, `stations`,
+`station:N[:checkpoint,yaw,pitch]`…) et `FASTFPS_SHOT_AT` le moment de la capture en secondes (2,5 par défaut).
+`FASTFPS_SET="shadows=0;msaa=1"` essaie des réglages sans les enregistrer, et `FASTFPS_BENCH=1` écrit
+les mesures (FPS, temps d'image, processeur, appels de dessin) à côté de la capture.
+
+Compiler vite pendant le développement : `cargo build --profile essai -p fastfps`.

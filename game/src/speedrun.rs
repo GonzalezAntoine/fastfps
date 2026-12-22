@@ -7,7 +7,91 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use fastfps_engine::prelude::*;
+
 pub const MAX_RECORDS: usize = 10;
+
+/// Médaille d'un parcours, de la plus facile à la plus dure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Medal {
+    Bronze,
+    Silver,
+    Gold,
+    Eclipse,
+}
+
+impl Medal {
+    pub const ALL: [Medal; 4] = [Medal::Bronze, Medal::Silver, Medal::Gold, Medal::Eclipse];
+
+    pub fn name(self) -> &'static str {
+        ["Bronze", "Argent", "Or", "Eclipse"][self as usize]
+    }
+
+    pub fn color(self) -> Color {
+        Color::hex([0xc77b45, 0xc9d2dc, 0xffc94a, 0xff4a6a][self as usize])
+    }
+}
+
+/// Fantôme : la meilleure course, rejouée à côté du joueur.
+#[derive(Clone, Default, Debug)]
+pub struct Ghost {
+    /// Position des pieds tous les [`Ghost::STEP`].
+    pub points: Vec<Vec3>,
+}
+
+impl Ghost {
+    pub const STEP: f32 = 0.1;
+
+    /// À appeler à chaque pas de la course : note la position quand il le faut.
+    pub fn record(&mut self, time: f32, at: Vec3) {
+        // Dix minutes au plus : une course oubliée ne remplit pas la mémoire.
+        if self.points.len() < 6000 && time >= self.points.len() as f32 * Self::STEP {
+            self.points.push(at);
+        }
+    }
+
+    /// Position et direction du mouvement à cet instant (`None` : la course est finie).
+    pub fn at(&self, time: f32) -> Option<(Vec3, Vec3)> {
+        let t = time.max(0.0) / Self::STEP;
+        let i = t as usize;
+        let (&a, &b) = (self.points.get(i)?, self.points.get(i + 1)?);
+        // Flash ou retour au checkpoint : on saute au lieu de glisser à travers le décor.
+        let at = if a.distance(b) > 4.0 { a } else { a.lerp(b, t.fract()) };
+        Some((at, b - a))
+    }
+
+    fn path(records: &Records) -> PathBuf {
+        let stem = records.path().file_stem().map_or(String::new(), |s| s.to_string_lossy().into_owned());
+        crate::data_dir().join(format!("{stem}.ghost"))
+    }
+
+    /// Fantôme du record de `records` (vide s'il n'y en a pas).
+    pub fn load(records: &Records) -> Self {
+        let text = std::fs::read_to_string(Self::path(records)).unwrap_or_default();
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Self {
+        let points = text
+            .lines()
+            .map_while(|l| {
+                let v = parse_list(l);
+                (v.len() == 3 && v.iter().all(|x| x.is_finite())).then(|| vec3(v[0], v[1], v[2]))
+            })
+            .collect();
+        Self { points }
+    }
+
+    fn text(&self) -> String {
+        self.points.iter().map(|p| format!("{:.2},{:.2},{:.2}\n", p.x, p.y, p.z)).collect()
+    }
+
+    pub fn save(&self, records: &Records) {
+        if let Err(e) = std::fs::write(Self::path(records), self.text()) {
+            log::warn!("Impossible d'enregistrer le fantôme : {e}");
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct RunRecord {
@@ -43,17 +127,12 @@ impl Records {
         crate::data_dir().join(file)
     }
 
-    /// Records du défi « Le Calvaire ».
-    pub fn load() -> Self {
-        Self::load_file("")
-    }
-
     /// Records d'une carte perso.
     pub fn load_map(map_file: &str) -> Self {
         Self::load_file(&format!("records_{map_file}.cfg"))
     }
 
-    fn load_file(file: &str) -> Self {
+    pub fn load_file(file: &str) -> Self {
         let mut r = Records { file: file.to_string(), ..Default::default() };
         let Ok(text) = std::fs::read_to_string(r.path()) else { return r };
         for line in text.lines() {
@@ -78,7 +157,7 @@ impl Records {
     }
 
     pub fn save(&self) {
-        let mut out = String::from("# Records du défi « Le Calvaire »\n");
+        let mut out = String::from("# Records FastFPS\n");
         let _ = writeln!(out, "pb_splits={}", join(&self.pb_splits));
         let _ = writeln!(out, "gold={}", join(&self.gold));
         for run in &self.runs {
@@ -168,6 +247,11 @@ pub struct Results {
     pub deaths: u32,
     pub rank: Option<usize>,
     pub previous_best: Option<f32>,
+    pub medal: Option<Medal>,
+    /// Prochaine médaille et son temps.
+    pub next_medal: Option<(Medal, f32)>,
+    /// Il existe une station suivante.
+    pub has_next: bool,
 }
 
 impl Results {
@@ -219,6 +303,24 @@ mod tests {
         assert_eq!(format_delta(2.0), "+2.00");
         assert_eq!(format_date(0), "01/01/1970");
         assert_eq!(format_date(1_796_083_200), "01/12/2026");
+    }
+
+    #[test]
+    fn le_fantome_suit_la_course() {
+        let mut g = Ghost::default();
+        for i in 0..=60 {
+            let t = i as f32 / 60.0;
+            g.record(t, vec3(t * 10.0, 0.0, 0.0));
+        }
+        let (p, dir) = g.at(0.45).unwrap();
+        assert!((p.x - 4.5).abs() < 0.35, "{p}");
+        assert!(dir.x > 0.0);
+        assert!(g.at(5.0).is_none());
+        let copy = Ghost::parse(&g.text());
+        assert_eq!(copy.points.len(), g.points.len());
+        // Un fichier abîmé ne fait pas planter
+        assert_eq!(Ghost::parse("1,2,3\nn'importe quoi\n4,5,6").points.len(), 1);
+        assert!(Ghost::parse("1,NaN,3").points.is_empty());
     }
 
     #[test]

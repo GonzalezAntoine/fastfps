@@ -8,6 +8,7 @@ use fastfps_engine::prelude::*;
 
 use crate::assets::{self, ModelId};
 use crate::models::{self, pal};
+use crate::traps::Traps;
 
 /// `user` des colliders : permet de savoir ce qu'un raycast a touché.
 pub const TAG_TERRAIN: u64 = 1;
@@ -34,7 +35,147 @@ pub struct JumpPad {
     pub launch: Vec3,
 }
 
+/// Lumière et atmosphère d'un niveau.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mood {
+    /// Terres désolées sous l'éclipse.
+    #[default]
+    Wastes,
+    /// Au-dessus d'une mer de lave.
+    Lava,
+    /// Cendre et lune froide (La Gorge).
+    Ash,
+    /// Mer d'esprits (Les Âmes).
+    Souls,
+    /// Crépuscule de cuivre (L'Horloge).
+    Brass,
+    /// Gouffre violet (L'Abîme).
+    Abyss,
+    /// L'éclipse occupe tout le ciel (L'Ascension).
+    Zenith,
+}
+
+impl Mood {
+    pub fn environment(self) -> Environment {
+        let eclipse = Environment {
+            sun_direction: vec3(0.12, 0.62, -0.78).normalize(),
+            sun_color: Color::hex(0xffa06c),
+            sun_intensity: 3.0,
+            ambient_sky: Color::hex(0x8a7088).scale(1.0),
+            ambient_ground: Color::hex(0x6a4a46).scale(0.9),
+            sky_zenith: Color::hex(0x080103),
+            sky_horizon: Color::hex(0x521610),
+            fog_density: 0.012,
+            fog_start: 14.0,
+            eclipse: 1.0,
+            sun_size: 0.075,
+            sky_swirl: 1.0,
+            cloud_color: Color::hex(0x0e0203),
+            saturation: 0.95,
+            contrast: 1.03,
+            exposure: 1.0,
+            ..Environment::default()
+        };
+        match self {
+            Mood::Wastes => eclipse,
+            Mood::Lava => Environment {
+                ambient_ground: Color::hex(0xb8401a).scale(0.75),
+                haze_color: Color::hex(0xa82c0c).scale(0.7),
+                haze_top: -12.0,
+                haze_density: 0.02,
+                ..eclipse
+            },
+            Mood::Ash => Environment {
+                sun_color: Color::hex(0xc8d4ea),
+                sun_intensity: 2.6,
+                ambient_sky: Color::hex(0x7c869a),
+                ambient_ground: Color::hex(0x4c4a52),
+                sky_zenith: Color::hex(0x07090e),
+                sky_horizon: Color::hex(0x3a424e),
+                cloud_color: Color::hex(0x0b0d12),
+                haze_color: Color::hex(0x4a5260),
+                haze_top: -6.0,
+                haze_density: 0.03,
+                ..eclipse
+            },
+            Mood::Souls => Environment {
+                sun_color: Color::hex(0x86f0d8),
+                sun_intensity: 2.4,
+                ambient_sky: Color::hex(0x4f8a94),
+                ambient_ground: Color::hex(0x2a7068),
+                sky_zenith: Color::hex(0x02080c),
+                sky_horizon: Color::hex(0x0d3a40),
+                cloud_color: Color::hex(0x020a0c),
+                haze_color: Color::hex(0x0e6a5c),
+                haze_top: -10.0,
+                haze_density: 0.022,
+                ..eclipse
+            },
+            Mood::Brass => Environment {
+                sun_direction: vec3(-0.5, 0.42, -0.76).normalize(),
+                sun_color: Color::hex(0xffc474),
+                sun_intensity: 3.4,
+                ambient_sky: Color::hex(0x8c7a68),
+                ambient_ground: Color::hex(0x6e4c30),
+                sky_zenith: Color::hex(0x0a0704),
+                sky_horizon: Color::hex(0x5c3a1a),
+                cloud_color: Color::hex(0x120a04),
+                haze_color: Color::hex(0x8a5420),
+                haze_top: -8.0,
+                haze_density: 0.02,
+                ..eclipse
+            },
+            Mood::Abyss => Environment {
+                sun_direction: vec3(0.2, 0.5, -0.84).normalize(),
+                sun_color: Color::hex(0xd890ff),
+                sun_intensity: 2.6,
+                ambient_sky: Color::hex(0x7060a0),
+                ambient_ground: Color::hex(0x503070),
+                sky_zenith: Color::hex(0x04020c),
+                sky_horizon: Color::hex(0x2a1a42),
+                cloud_color: Color::hex(0x07030f),
+                haze_color: Color::hex(0x3e2860),
+                haze_top: -30.0,
+                haze_density: 0.02,
+                ..eclipse
+            },
+            Mood::Zenith => Environment {
+                sun_direction: vec3(0.05, 0.8, -0.6).normalize(),
+                sun_color: Color::hex(0xff7a54),
+                sun_intensity: 3.6,
+                sun_size: 0.17,
+                ambient_sky: Color::hex(0x94606c),
+                ambient_ground: Color::hex(0x8a2a1a),
+                sky_horizon: Color::hex(0x4a1210),
+                haze_color: Color::hex(0x7a2410),
+                haze_top: -6.0,
+                haze_density: 0.02,
+                ..eclipse
+            },
+        }
+    }
+
+    /// Teinte de la mer en contrebas (lave par défaut).
+    pub fn sea(self) -> Color {
+        match self {
+            Mood::Ash => Color::linear(0.35, 1.1, 3.0),
+            Mood::Souls => Color::linear(0.12, 3.4, 3.2),
+            Mood::Brass => Color::linear(1.0, 1.9, 1.0),
+            Mood::Abyss => Color::linear(0.55, 0.9, 4.0),
+            _ => Color::WHITE,
+        }
+    }
+}
+
 pub struct Level {
+    pub mood: Mood,
+    /// Plateformes mobiles, dalles fragiles, âmes, lames.
+    pub traps: Traps,
+    /// Checkpoint verrouillé tant que les `n` premières cibles ne sont pas détruites : une chute
+    /// ramène ainsi toujours là où il reste une cible (vide : aucun verrou).
+    pub gates: Vec<usize>,
+    /// Points de passage entre chaque checkpoint et le suivant.
+    pub route: Vec<Vec<Vec3>>,
     pub props: Vec<Prop>,
     /// Checkpoints : (point de réapparition, position de la flamme du brasero).
     pub checkpoints: Vec<(Vec3, Vec3)>,
@@ -115,7 +256,7 @@ impl Builder<'_, '_> {
     /// Envoie un mesh au GPU (ou rien en mode test).
     pub fn mesh(&mut self, data: &MeshData) -> MeshId {
         match &mut self.ctx {
-            Some(ctx) => ctx.create_mesh(data),
+            Some(ctx) => ctx.create_mesh(&models::dress(data.clone(), Surface::default())),
             None => MeshId::NONE,
         }
     }
@@ -454,6 +595,10 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     let flame_mesh = b.mesh(&models::flame());
 
     Level {
+        mood: Mood::Wastes,
+        traps: Traps::default(),
+        gates: Vec::new(),
+        route: Vec::new(),
         props: b.props,
         checkpoints: Vec::new(),
         kill_y: -40.0,

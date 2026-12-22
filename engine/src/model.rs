@@ -14,7 +14,7 @@ use gltf::image::{Data as Image, Format};
 use gltf::mesh::Mode;
 
 use crate::color::Color;
-use crate::mesh::{MeshData, Vertex};
+use crate::mesh::{MeshData, Surface, Texture, Vertex};
 
 #[derive(Clone, Debug, Default)]
 pub struct Model {
@@ -129,6 +129,7 @@ impl Model {
         let pbr = material.pbr_metallic_roughness();
         let [r, g, b, _] = pbr.base_color_factor();
         let base = Vec3::new(r, g, b);
+        let surface = surface_of(&material);
         let emission = Vec3::from(material.emissive_factor()) * material.emissive_strength().unwrap_or(1.0);
         let texture = |info: Option<gltf::texture::Info>| {
             info.and_then(|t| {
@@ -177,6 +178,7 @@ impl Model {
                     position: p.to_array(),
                     normal: normal.to_array(),
                     color: (face * tint).to_array(),
+                    surface: surface.pack(),
                 });
             }
             part.indices.extend([first, first + 1, first + 2]);
@@ -190,17 +192,17 @@ impl Model {
 
         for (mesh, glow) in [(&self.body, false), (&self.glow, true)] {
             // Faces regroupées par couleur, dans l'ordre d'apparition
-            let mut groups: Vec<([f32; 3], Vec<[u32; 3]>)> = Vec::new();
-            let mut index: HashMap<[u32; 3], usize> = HashMap::new();
+            let mut groups: Vec<([f32; 3], Surface, Vec<[u32; 3]>)> = Vec::new();
+            let mut index: HashMap<([u32; 3], [u8; 4]), usize> = HashMap::new();
             for t in mesh.indices.chunks_exact(3) {
-                let color = mesh.vertices[t[0] as usize].color;
-                let k = *index.entry(color.map(f32::to_bits)).or_insert_with(|| {
-                    groups.push((color, Vec::new()));
+                let Vertex { color, surface, .. } = mesh.vertices[t[0] as usize];
+                let k = *index.entry((color.map(f32::to_bits), surface)).or_insert_with(|| {
+                    groups.push((color, Surface::unpack(surface), Vec::new()));
                     groups.len() - 1
                 });
-                groups[k].1.push([t[0], t[1], t[2]]);
+                groups[k].2.push([t[0], t[1], t[2]]);
             }
-            for (color, tris) in groups {
+            for (color, surface, tris) in groups {
                 // Sommets fusionnés : dans Blender, les faces restent reliées entre elles.
                 let mut points: Vec<[f32; 3]> = Vec::new();
                 let mut shared: HashMap<[u32; 3], u32> = HashMap::new();
@@ -246,9 +248,11 @@ impl Model {
                 let [r, g, b] = color.map(|v| v.clamp(0.0, 1.0));
                 let emissive = if glow { format!(r#","emissiveFactor":[{r},{g},{b}]"#) } else { String::new() };
                 materials.push(format!(
-                    r#"{{"name":"{} {}","pbrMetallicRoughness":{{"baseColorFactor":[{r},{g},{b},1],"metallicFactor":0,"roughnessFactor":1}}{emissive}}}"#,
-                    if glow { "lumiere" } else { "couleur" },
+                    r#"{{"name":"{} {}","pbrMetallicRoughness":{{"baseColorFactor":[{r},{g},{b},1],"metallicFactor":{},"roughnessFactor":{}}}{emissive}}}"#,
+                    if glow { "lumiere" } else { surface.texture.label() },
                     materials.len() + 1,
+                    surface.metallic,
+                    surface.roughness,
                 ));
             }
         }
@@ -278,6 +282,16 @@ impl Model {
         out.extend_from_slice(&bin);
         out
     }
+}
+
+/// Matière d'un matériau : rugosité et métal de Blender. Le nom du matériau peut choisir la
+/// texture (« metal », « maconnerie 3 »…) ; sinon elle se déduit du métal.
+fn surface_of(material: &gltf::Material) -> Surface {
+    let pbr = material.pbr_metallic_roughness();
+    let name = material.name().unwrap_or_default().to_lowercase();
+    let named = Texture::ALL.into_iter().find(|t| name.starts_with(t.label()));
+    let texture = named.unwrap_or(if pbr.metallic_factor() > 0.5 { Texture::Metal } else { Texture::Rock });
+    Surface::new(pbr.roughness_factor(), pbr.metallic_factor(), texture)
 }
 
 /// Pixel (couleur linéaire) le plus proche de `uv`, l'image se répétant à l'infini.

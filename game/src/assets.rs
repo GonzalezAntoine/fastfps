@@ -104,7 +104,13 @@ impl ModelId {
             ModelId::Shrine => (models::shrine(), models::shrine_runes()),
             ModelId::Sword => (models::giant_sword(), MeshData::default()),
         };
-        Model { body, glow }
+        // Les couleurs hors palette : peau et carapace pour les démons, pierre pour le reste.
+        let other = match self {
+            ModelId::Ghoul | ModelId::Brute | ModelId::Eye => models::FLESH,
+            ModelId::Soul => models::SMOOTH,
+            _ => Surface::default(),
+        };
+        Model { body: models::dress(body, other), glow: models::dress(glow, models::SMOOTH) }
     }
 }
 

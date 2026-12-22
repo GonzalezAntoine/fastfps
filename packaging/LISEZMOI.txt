@@ -33,6 +33,11 @@ Commandes (modifiables dans Paramètres > Touches)
 Astuces : cours le long d'un mur pour faire un wall run, saute contre un rebord en
 avançant pour l'escalader, marche sur les cercles de runes pour être projeté en l'air.
 
+Les Stations : six parcours chronométrés, de plus en plus durs. Les orbes bleues rendent dash,
+flash et double saut ; les lames tuent ; les dalles claires s'effondrent sous tes pieds.
+
+Si le jeu est lent : Paramètres > Performances > Qualité graphique « Moyen » ou « Bas ».
+
 Réglages et captures
 --------------------
 Windows : %APPDATA%\FastFPS

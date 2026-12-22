@@ -23,6 +23,73 @@ pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub color: [f32; 3],
+    /// Matière, voir [`Surface::pack`].
+    pub surface: [u8; 4],
+}
+
+/// Relief et usure dessinés sur une face (textures générées par le moteur).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Texture {
+    #[default]
+    Rock = 0,
+    /// Pierres taillées et joints.
+    Masonry = 1,
+    Metal = 2,
+    /// Fibres : bois, cuir, chair, os.
+    Organic = 3,
+    /// Aucune.
+    Smooth = 4,
+    /// Lave animée (ignore l'éclairage).
+    Lava = 5,
+}
+
+impl Texture {
+    pub const ALL: [Texture; 6] =
+        [Texture::Rock, Texture::Masonry, Texture::Metal, Texture::Organic, Texture::Smooth, Texture::Lava];
+
+    /// Nom utilisé pour les matériaux des fichiers `.glb`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Texture::Rock => "roche",
+            Texture::Masonry => "maconnerie",
+            Texture::Metal => "metal",
+            Texture::Organic => "organique",
+            Texture::Smooth => "lisse",
+            Texture::Lava => "lave",
+        }
+    }
+}
+
+/// Matière d'une face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Surface {
+    /// 0 = miroir, 1 = mat.
+    pub roughness: f32,
+    /// 0 = pierre, bois… 1 = métal.
+    pub metallic: f32,
+    pub texture: Texture,
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Self::new(0.85, 0.0, Texture::Rock)
+    }
+}
+
+impl Surface {
+    pub const fn new(roughness: f32, metallic: f32, texture: Texture) -> Self {
+        Self { roughness, metallic, texture }
+    }
+
+    pub fn pack(self) -> [u8; 4] {
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        [byte(self.roughness), byte(self.metallic), self.texture as u8, 0]
+    }
+
+    pub fn unpack(b: [u8; 4]) -> Self {
+        let texture = Texture::ALL.get(b[2] as usize).copied().unwrap_or_default();
+        Self { roughness: b[0] as f32 / 255.0, metallic: b[1] as f32 / 255.0, texture }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -62,6 +129,7 @@ impl MeshBuilder {
                 position: p.to_array(),
                 normal: n.to_array(),
                 color: col,
+                surface: Surface::default().pack(),
             });
         }
         self.mesh.indices.extend([base, base + 1, base + 2]);
@@ -140,6 +208,7 @@ impl MeshData {
             position: m.transform_point3(Vec3::from(v.position)).to_array(),
             normal: (nm * Vec3::from(v.normal)).normalize_or_zero().to_array(),
             color: v.color,
+            surface: v.surface,
         }));
         self.indices.extend(other.indices.iter().map(|i| i + base));
     }
@@ -181,6 +250,15 @@ impl MeshData {
         let mut m = self.clone();
         for v in &mut m.vertices {
             v.color = color.rgb();
+        }
+        m
+    }
+
+    /// Copie avec la même matière partout.
+    pub fn with_surface(&self, surface: Surface) -> MeshData {
+        let mut m = self.clone();
+        for v in &mut m.vertices {
+            v.surface = surface.pack();
         }
         m
     }

@@ -12,7 +12,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use fastfps_engine::noise::Rng;
 use fastfps_engine::prelude::*;
 
-use crate::level::{Builder, JumpPad, Level, TAG_PROP};
+use crate::level::{Builder, JumpPad, Level, Mood, TAG_PROP};
 use crate::assets::{self, ModelId};
 use crate::models::{self, pal};
 
@@ -220,6 +220,10 @@ pub fn build(ctx: Option<&mut Context>, world: &mut CollisionWorld) -> Level {
 
     let flame_mesh = b.mesh(&models::flame());
     Level {
+        mood: Mood::Lava,
+        traps: Default::default(),
+        gates: Vec::new(),
+        route: Vec::new(),
         props: b.props,
         checkpoints,
         kill_y: -22.0,

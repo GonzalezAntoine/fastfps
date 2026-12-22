@@ -13,6 +13,7 @@ use fastfps_engine::noise::Rng;
 use fastfps_engine::prelude::*;
 
 use crate::level::{Builder, JumpPad, Level, TAG_PROP};
+use crate::assets::{self, ModelId};
 use crate::models::{self, pal};
 
 /// Pavé défini par deux coins opposés.
@@ -52,9 +53,9 @@ pub fn build(ctx: Option<&mut Context>, world: &mut CollisionWorld) -> Level {
     let mut rng = Rng::new(666);
 
     let shrines = {
-        let data = models::shrine();
+        let Model { body: data, glow } = assets::load(ModelId::Shrine);
         let mesh = b.mesh(&data);
-        let runes = b.mesh(&models::shrine_runes());
+        let runes = b.mesh(&glow);
         Shrines { data, mesh, runes }
     };
     let face_pos_x = Quat::from_rotation_y(FRAC_PI_2); // ouverture vers +X
@@ -65,7 +66,7 @@ pub fn build(ctx: Option<&mut Context>, world: &mut CollisionWorld) -> Level {
     let mut targets = Vec::new();
     let mut checkpoints = Vec::new();
     let mut hints: Vec<(Vec3, f32, &'static str)> = Vec::new();
-    let brazier = models::brazier();
+    let brazier = assets::load(ModelId::Brazier).body;
     let brazier_mesh = b.mesh(&brazier);
     let brazier_collider = MeshData::cylinder(0.5, 1.9, 6, Color::WHITE);
     let mut checkpoint = |b: &mut Builder, spawn: Vec3, side: f32| {
@@ -168,9 +169,9 @@ pub fn build(ctx: Option<&mut Context>, world: &mut CollisionWorld) -> Level {
     hints.push((vec3(0.0, -9.0, -177.5), 3.0, "Une cible est cachee SOUS cette plateforme : saute dans le vide et vise vers le haut !"));
 
     // Tremplin vers la flèche
-    let pad_base = models::rune_pad_base();
-    let pad_mesh = b.mesh(&pad_base);
-    let pad_glow = b.mesh(&models::rune_pad_glow());
+    let pad = assets::load(ModelId::Pad);
+    let pad_mesh = b.mesh(&pad.body);
+    let pad_glow = b.mesh(&pad.glow);
     let pad_pos = vec3(0.0, -9.0, -182.0);
     b.world.add_mesh(&MeshData::cylinder(1.4, 0.2, 10, Color::WHITE), Mat4::from_translation(pad_pos), TAG_PROP);
     b.decor(pad_mesh, Mat4::from_translation(pad_pos), 0.0, 0);
@@ -211,7 +212,7 @@ pub fn build(ctx: Option<&mut Context>, world: &mut CollisionWorld) -> Level {
         let rot = Quat::from_euler(EulerRot::YXZ, rng.range(0.0, TAU), rng.range(-0.12, 0.12), rng.range(-0.12, 0.12));
         b.decor(spires[i % 3], Mat4::from_scale_rotation_translation(vec3(r, h, r), rot, vec3(x, -32.0, z)), 0.0, 0);
     }
-    let sword = b.mesh(&models::giant_sword());
+    let sword = b.mesh(&assets::load(ModelId::Sword).body);
     for (x, z, yaw, tilt) in [(-45.0, -150.0, 0.4, 0.2), (52.0, -60.0, 2.0, -0.15), (-30.0, -260.0, 1.1, 0.1)] {
         let rot = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(tilt);
         b.decor(sword, Mat4::from_scale_rotation_translation(Vec3::splat(1.6), rot, vec3(x, -34.0, z)), 0.0, 0);

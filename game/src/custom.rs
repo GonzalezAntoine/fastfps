@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use fastfps_engine::prelude::*;
 
 use crate::level::{JumpPad, Level, Prop, TAG_PROP};
+use crate::assets::{self, ModelId};
 use crate::models::{self, pal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -383,11 +384,13 @@ impl Kit {
         let cube = mesh(MeshData::cuboid(Vec3::ONE, Color::WHITE));
         let ramp = mesh(MeshData::ramp(Vec3::ONE, Color::WHITE));
         let cylinder = mesh(MeshData::cylinder(0.5, 1.0, 10, Color::WHITE));
-        let shrine = mesh(models::shrine());
-        let shrine_runes = mesh(models::shrine_runes()).1;
-        let pad = mesh(models::rune_pad_base());
-        let pad_glow = mesh(models::rune_pad_glow()).1;
-        let brazier = mesh(models::brazier()).1;
+        let Model { body, glow } = assets::load(ModelId::Shrine);
+        let shrine = mesh(body);
+        let shrine_runes = mesh(glow).1;
+        let Model { body, glow } = assets::load(ModelId::Pad);
+        let pad = mesh(body);
+        let pad_glow = mesh(glow).1;
+        let brazier = mesh(assets::load(ModelId::Brazier).body).1;
         let flame = mesh(models::flame()).1;
         let sea = mesh(MeshData::plane(vec2(1200.0, 1200.0), Color::hex(pal::LAVA))).1;
         Self { cube, ramp, cylinder, shrine, shrine_runes, pad, pad_glow, brazier, flame, sea }

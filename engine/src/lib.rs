@@ -6,6 +6,7 @@
 //! - **render** : rendu wgpu instancié, flat shading, ciel dégradé, brouillard, MSAA,
 //!   lignes de debug, viewmodel (arme) et rectangles d'interface.
 //! - **mesh** : génération de meshes low-poly (cube, rampe, icosphère, cylindre, cône, terrain…).
+//! - **model** : modèles `.glb` (Blender) : lecture et écriture.
 //! - **physics** : collisions par triangles, raycast, contrôleur de personnage FPS.
 //! - **input / camera / time / transform / color / noise** : les briques utilitaires.
 
@@ -16,6 +17,7 @@ pub mod character;
 pub mod color;
 pub mod input;
 pub mod mesh;
+pub mod model;
 pub mod noise;
 pub mod paths;
 pub mod physics;
@@ -36,6 +38,7 @@ pub mod prelude {
     pub use crate::color::Color;
     pub use crate::input::Input;
     pub use crate::mesh::{MeshBuilder, MeshData, Vertex};
+    pub use crate::model::Model;
     pub use crate::physics::{
         Aabb, CharacterController, ColliderId, CollisionWorld, MoveEvents, MoveInput,
         MoveSettings, Ray, RayHit, Triangle,

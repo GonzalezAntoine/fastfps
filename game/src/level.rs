@@ -6,6 +6,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use fastfps_engine::noise::{fbm2, hash2, Rng};
 use fastfps_engine::prelude::*;
 
+use crate::assets::{self, ModelId};
 use crate::models::{self, pal};
 
 /// `user` des colliders : permet de savoir ce qu'un raycast a touché.
@@ -154,7 +155,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     let mut braziers = Vec::new();
 
     // --- Remparts de la cour (assez hauts pour le wall run, avec des brèches) ---
-    let wall_data = models::castle_wall(9.0, 5.0, 1.2);
+    let wall_data = assets::load(ModelId::Wall).body;
     let wall_mesh = b.mesh(&wall_data);
     for i in 0..12 {
         let a = i as f32 / 12.0 * TAU;
@@ -165,7 +166,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     }
 
     // --- Caisses cerclées de fer (x, z, étage, rotation) ---
-    let crate_data = models::iron_crate(1.6);
+    let crate_data = assets::load(ModelId::Crate).body;
     let crate_mesh = b.mesh(&crate_data);
     let crates = [
         (6.0, 5.0, 0, 0.2),
@@ -257,9 +258,9 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     braziers.push(vec3(-36.0, g + 11.0, 7.0));
 
     // 4. Tremplins : cercles de runes
-    let pad_base = models::rune_pad_base();
-    let pad_mesh = b.mesh(&pad_base);
-    let pad_glow = b.mesh(&models::rune_pad_glow());
+    let pad = assets::load(ModelId::Pad);
+    let pad_mesh = b.mesh(&pad.body);
+    let pad_glow = b.mesh(&pad.glow);
     let mut pads = Vec::new();
     for (x, z, launch) in [
         (-12.0, 12.0, vec3(0.0, 17.0, 0.0)),
@@ -273,7 +274,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     }
 
     // --- Braseros dans la cour ---
-    let brazier_data = models::brazier();
+    let brazier_data = assets::load(ModelId::Brazier).body;
     let brazier_mesh = b.mesh(&brazier_data);
     let brazier_collider = MeshData::cylinder(0.5, 1.9, 6, Color::WHITE);
     for i in 0..8 {
@@ -358,7 +359,7 @@ pub fn build(ctx: &mut Context, world: &mut CollisionWorld) -> Level {
     }
 
     // Épées colossales plantées dans les collines
-    let sword = b.mesh(&models::giant_sword());
+    let sword = b.mesh(&assets::load(ModelId::Sword).body);
     for (a, d, tilt) in [(0.4f32, 100.0f32, 0.18f32), (2.2, 92.0, -0.22), (3.6, 110.0, 0.12), (5.1, 96.0, -0.15)] {
         let (x, z) = (a.cos() * d, a.sin() * d);
         let rot = Quat::from_rotation_y(rng.range(0.0, TAU)) * Quat::from_rotation_z(tilt);

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use glam::Vec2;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, DeviceId, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
@@ -43,6 +43,8 @@ pub struct EngineConfig {
     pub screenshot_dir: Option<std::path::PathBuf>,
     /// Ouvre la fenêtre directement en plein écran (sans bordure).
     pub fullscreen: bool,
+    /// Écran où ouvrir la fenêtre : 1 = principal, 2 = le suivant… (`None` : choix du système).
+    pub monitor: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -58,6 +60,7 @@ impl Default for EngineConfig {
             screenshot_key: Some(KeyCode::F12),
             screenshot_dir: None,
             fullscreen: false,
+            monitor: None,
         }
     }
 }
@@ -349,10 +352,24 @@ impl<G: Game> ApplicationHandler for App<G> {
         if self.state.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        // L'écran principal d'abord, puis les autres. Un numéro inconnu est ignoré.
+        let monitor = self.config.monitor.and_then(|n| {
+            let primary = event_loop.primary_monitor();
+            let others = event_loop.available_monitors().filter(|m| Some(m) != primary.as_ref());
+            let found = primary.clone().into_iter().chain(others).nth(n.checked_sub(1)?);
+            if found.is_none() {
+                log::warn!("Écran {n} introuvable");
+            }
+            found
+        });
+        let mut attrs = Window::default_attributes()
             .with_title(&self.config.title)
             .with_inner_size(LogicalSize::new(self.config.width, self.config.height))
-            .with_fullscreen(self.config.fullscreen.then_some(Fullscreen::Borderless(None)));
+            .with_fullscreen(self.config.fullscreen.then(|| Fullscreen::Borderless(monitor.clone())));
+        if let Some(m) = &monitor {
+            let p = m.position();
+            attrs = attrs.with_position(PhysicalPosition::new(p.x + 80, p.y + 80));
+        }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {

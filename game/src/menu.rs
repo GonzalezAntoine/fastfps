@@ -432,7 +432,7 @@ fn draw_credits(ui: &mut Ui) -> bool {
         ("FastFPS - Sous l'eclipse", "Jeu et moteur ecrits en Rust, tout est genere par code."),
         ("Bruitages", "Kenney.nl - packs Sci-fi, Interface et RPG (CC0)."),
         ("Ambiance sonore", "Generee par le jeu (drone, vent, grondements)."),
-        ("Rendu et fenetre", "wgpu, winit, glam (licences MIT / Apache 2.0)."),
+        ("Rendu et fenetre", "wgpu, winit, glam, gltf (licences MIT / Apache 2.0)."),
         ("Son", "cpal et lewton (licences Apache 2.0 / MIT)."),
         ("Police", "Police pixel 5x7 dessinee pour le jeu."),
     ];

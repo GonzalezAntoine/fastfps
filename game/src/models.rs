@@ -334,9 +334,6 @@ pub fn eye_iris() -> MeshData {
 // Vue à la première personne : canon à main + gantelet (canon vers -Z)
 // =============================================================================
 
-/// Bout du canon dans le repère de l'arme.
-pub const MUZZLE: Vec3 = Vec3::new(0.0, 0.0, -0.5);
-
 pub fn hand_cannon() -> MeshData {
     let iron = c(pal::IRON);
     let dark = c(pal::IRON_DARK);

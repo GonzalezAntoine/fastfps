@@ -7,6 +7,7 @@
 // En release sous Windows : pas de fenêtre de console à côté du jeu.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assets;
 mod challenge;
 mod custom;
 mod editor;
@@ -22,12 +23,12 @@ use std::f32::consts::TAU;
 
 use fastfps_engine::noise::Rng;
 use fastfps_engine::prelude::*;
+use assets::{Change, ModelId, Watcher};
 use custom::{Kit, MapData};
 use editor::{EdSound, Editor, EditorAction, EyeMeshes};
 use horde::{EnemyKind, EnemyState, Horde, HordeEvent, HordeRecords, PlayerView};
 use level::Level;
 use menu::{Menu, MenuInfo, PerfInfo, Screen};
-use models::MUZZLE;
 use settings::{bind_label, Action, Settings, VIEW_DISTANCES};
 use sfx::Sfx;
 use speedrun::{format_delta, format_time, Records, Results, Run, SplitPopup};
@@ -51,6 +52,8 @@ const FLASH_COOLDOWN_CHALLENGE: f32 = 3.0;
 /// Portée de l'arme en défi : il faut s'approcher des cibles.
 const CHALLENGE_RANGE: f32 = 32.0;
 const JUMP_BUFFER: f32 = 0.15;
+/// Durée d'affichage d'un message sur les modèles.
+const TOAST_TIME: f32 = 5.0;
 
 struct Target {
     home: Vec3,
@@ -263,6 +266,12 @@ struct FpsGame {
     menu_was_open: bool,
     /// Meshes des ennemis de la Horde.
     horde_meshes: HordeMeshes,
+    /// Bout du canon dans le repère de l'arme.
+    muzzle: Vec3,
+    /// Modèles `.glb` surveillés (exports de Blender).
+    watcher: Watcher,
+    /// Messages sur les modèles, avec leur durée restante.
+    toasts: Vec<(String, f32)>,
     /// Mode capture automatique (tests) : `FASTFPS_SCREENSHOT=chemin`, `FASTFPS_VIEW=menu|settings:N|game`.
     auto_screenshot: Option<(String, String)>,
     screenshot_taken: bool,
@@ -863,7 +872,7 @@ impl FpsGame {
 
         let spread = self.rng.unit_vector() * 0.003;
         let ray = Ray::new(self.camera.position, self.camera.forward() + spread);
-        let muzzle = self.view_model_matrix().transform_point3(MUZZLE);
+        let muzzle = self.view_model_matrix().transform_point3(self.muzzle);
         self.recoil = (self.recoil + 0.2).min(1.6);
 
         // Coup de feu : explosion « croquante » + déclic métallique
@@ -1261,13 +1270,16 @@ impl Game for FpsGame {
 
         // Collision des cibles : une simple sphère (le visuel est un œil).
         let target_data = MeshData::icosphere(0.6, 1, Color::WHITE);
+        let (weapon, eye) = (assets::load(ModelId::Weapon), assets::load(ModelId::Eye));
+        let (ghoul, brute) = (assets::load(ModelId::Ghoul), assets::load(ModelId::Brute));
+        let (watcher, problems) = Watcher::new();
         let meshes = Meshes {
             cube: ctx.create_mesh(&MeshData::cuboid(Vec3::ONE, Color::WHITE)),
-            eye_body: ctx.create_mesh(&models::eye_body()),
-            eye_iris: ctx.create_mesh(&models::eye_iris()),
-            gun: ctx.create_mesh(&models::hand_cannon()),
-            gun_runes: ctx.create_mesh(&models::hand_cannon_runes()),
-            gauntlet: ctx.create_mesh(&models::gauntlet()),
+            eye_body: ctx.create_mesh(&eye.body),
+            eye_iris: ctx.create_mesh(&eye.glow),
+            gun: ctx.create_mesh(&weapon.body),
+            gun_runes: ctx.create_mesh(&weapon.glow),
+            gauntlet: ctx.create_mesh(&assets::load(ModelId::Gauntlet).body),
             flash: ctx.create_mesh(&MeshData::icosphere(1.0, 0, Color::WHITE)),
         };
 
@@ -1362,12 +1374,15 @@ impl Game for FpsGame {
             kill_popup: None,
             menu_was_open: true,
             horde_meshes: HordeMeshes {
-                ghoul: ctx.create_mesh(&models::ghoul()),
-                ghoul_eyes: ctx.create_mesh(&models::ghoul_eyes()),
-                brute: ctx.create_mesh(&models::brute()),
-                brute_eyes: ctx.create_mesh(&models::brute_eyes()),
-                soul: ctx.create_mesh(&models::soul_orb()),
+                ghoul: ctx.create_mesh(&ghoul.body),
+                ghoul_eyes: ctx.create_mesh(&ghoul.glow),
+                brute: ctx.create_mesh(&brute.body),
+                brute_eyes: ctx.create_mesh(&brute.glow),
+                soul: ctx.create_mesh(&assets::load(ModelId::Soul).body),
             },
+            muzzle: assets::muzzle(&weapon),
+            watcher,
+            toasts: problems.into_iter().map(|p| (p, TOAST_TIME)).collect(),
             auto_screenshot,
             screenshot_taken: false,
         };
@@ -1481,6 +1496,8 @@ impl Game for FpsGame {
         let master = if s.mute_unfocused && !focused { 0.0 } else { s.vol_master };
         let (fx, amb, ui) = (s.vol_effects, s.vol_ambience, s.vol_ui);
         ctx.audio().set_volumes(master, fx, amb, ui);
+
+        self.watch_models(ctx, dt);
 
         // Effets qui s'estompent même en pause
         self.screen_flash = (self.screen_flash - dt).max(0.0);
@@ -1760,6 +1777,64 @@ impl Game for FpsGame {
     }
 
     fn render(&mut self, ctx: &mut Context, frame: &mut Frame) {
+        self.render_frame(ctx, frame);
+        self.draw_toasts(frame);
+    }
+}
+
+impl FpsGame {
+    /// Recharge les modèles réexportés depuis Blender.
+    fn watch_models(&mut self, ctx: &mut Context, dt: f32) {
+        for (_, left) in &mut self.toasts {
+            *left -= dt;
+        }
+        self.toasts.retain(|(_, left)| *left > 0.0);
+        for change in self.watcher.update(dt) {
+            let text = match change {
+                Change::Message(text) => text,
+                Change::Reload(id, model, text) => {
+                    self.show_model(ctx, id, &model);
+                    text
+                }
+            };
+            self.toasts.push((text, TOAST_TIME));
+        }
+    }
+
+    fn show_model(&mut self, ctx: &mut Context, id: ModelId, model: &Model) {
+        let (m, h) = (&self.meshes, &self.horde_meshes);
+        let (body, glow) = match id {
+            ModelId::Weapon => (m.gun, Some(m.gun_runes)),
+            ModelId::Gauntlet => (m.gauntlet, None),
+            ModelId::Eye => (m.eye_body, Some(m.eye_iris)),
+            ModelId::Ghoul => (h.ghoul, Some(h.ghoul_eyes)),
+            ModelId::Brute => (h.brute, Some(h.brute_eyes)),
+            ModelId::Soul => (h.soul, None),
+            _ => return, // décor : au prochain lancement
+        };
+        ctx.update_mesh(body, &model.body);
+        if let Some(glow) = glow {
+            ctx.update_mesh(glow, &model.glow);
+        }
+        if id == ModelId::Weapon {
+            self.muzzle = assets::muzzle(model);
+        }
+    }
+
+    /// Messages sur les modèles, en bas à gauche, par-dessus tout le reste.
+    fn draw_toasts(&self, frame: &mut Frame) {
+        let screen = frame.screen_size();
+        let k = (screen.y / 720.0).max(0.75);
+        let font = (2.0 * k).round().max(1.0);
+        for (i, (text, _)) in self.toasts.iter().rev().take(4).enumerate() {
+            let y = screen.y - (110.0 + i as f32 * 32.0) * k;
+            let w = Frame::text_width(text, font);
+            frame.ui_rect(14.0 * k, y - 7.0 * k, w + 20.0 * k, 28.0 * k, Color::hex(0x0c0809).with_alpha(0.85));
+            frame.text_shadowed(24.0 * k, y, font, Color::hex(0xe8dcc0), text);
+        }
+    }
+
+    fn render_frame(&mut self, ctx: &mut Context, frame: &mut Frame) {
         let dt = ctx.time().delta();
         self.flush_sounds(ctx);
         let s = &self.settings;
@@ -1913,7 +1988,7 @@ impl Game for FpsGame {
         // --- Arme (canon à main + gantelet) ---
         let vm = self.view_model_matrix();
         if self.muzzle_flash > 0.0 {
-            frame.point_light(vm.transform_point3(MUZZLE), Color::hex(0xff7a2a), 4.0, 9.0);
+            frame.point_light(vm.transform_point3(self.muzzle), Color::hex(0xff7a2a), 4.0, 9.0);
         }
         if s.show_weapon && !self.menu.is_open() {
             frame.draw_viewmodel(self.meshes.gun, vm, Color::WHITE, 0.0);
@@ -1921,7 +1996,7 @@ impl Game for FpsGame {
             let pulse = 0.65 + 0.35 * (t * 2.5).sin() + self.recoil * 0.3;
             frame.draw_viewmodel(self.meshes.gun_runes, vm, Color::WHITE, pulse.min(1.0));
             if self.muzzle_flash > 0.0 {
-                let m = vm * Mat4::from_scale_rotation_translation(Vec3::splat(0.07), Quat::from_rotation_z(t * 40.0), MUZZLE);
+                let m = vm * Mat4::from_scale_rotation_translation(Vec3::splat(0.07), Quat::from_rotation_z(t * 40.0), self.muzzle);
                 frame.draw_viewmodel(self.meshes.flash, m, Color::hex(0xff7a2a), 1.0);
             }
         }
@@ -2047,12 +2122,33 @@ impl Game for FpsGame {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,wgpu_hal=error,fastfps_engine=info"))
         .init();
+    // Options : `--ecran N` (1 = principal) et `--exporter-modeles [dossier]` (pour Blender).
+    let mut monitor = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--ecran" => monitor = args.next().and_then(|n| n.parse().ok()),
+            "--exporter-modeles" => {
+                let dir = args.next().unwrap_or_else(|| "modeles-origine".into());
+                match assets::export_builtin(dir.as_ref()) {
+                    Ok(n) => println!("{n} modeles ecrits dans {dir}"),
+                    Err(e) => {
+                        eprintln!("Export impossible dans {dir} : {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            other => log::warn!("Option inconnue : {other}"),
+        }
+    }
     // Les tests de capture restent en fenêtre ; sinon on respecte le réglage (plein écran par défaut).
     let fullscreen = std::env::var_os("FASTFPS_SCREENSHOT").is_none() && Settings::load().fullscreen;
     let config = EngineConfig {
         title: "FastFPS".into(),
         screenshot_dir: Some(data_dir().join("captures")),
         fullscreen,
+        monitor,
         ..Default::default()
     };
     if let Err(e) = fastfps_engine::app::run::<FpsGame>(config) {

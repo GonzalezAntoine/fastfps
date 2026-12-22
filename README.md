@@ -135,6 +135,49 @@ s'alignent sur la grille (0,25 à 2 m). Les cartes sont des fichiers texte dans
 on peut les partager en copiant le fichier `.map`.
 
 Le jeu s'ouvre en plein écran (sans bordure) ; F11 ou Paramètres > Graphismes pour le mode fenêtré.
+Pour l'ouvrir sur un autre écran : `cargo run --release -p fastfps -- --ecran 2` (1 = écran principal).
+
+## Modèles Blender
+
+Les modèles du jeu peuvent être remplacés par des fichiers `.glb` faits dans Blender.
+
+1. **Partir d'un modèle d'origine** (recommandé : la taille et le sens sont déjà bons) :
+
+   ```powershell
+   cargo run --release -p fastfps -- --exporter-modeles
+   ```
+
+   Les 12 modèles sont écrits dans `modeles-origine/` (un fichier existant n'est jamais remplacé).
+   Dans Blender : **File > Import > glTF 2.0**.
+2. **Exporter** avec **File > Export > glTF 2.0** (format `.glb`), dans `game/assets/models/`,
+   avec l'un des noms ci-dessous.
+3. **Voir le résultat** : si le jeu tourne, l'arme, les démons et l'âme changent aussitôt.
+   Le décor demande de relancer le jeu, car il sert aussi aux collisions.
+
+| Fichier | Modèle | Origine (0, 0, 0) |
+|---|---|---|
+| `arme.glb` | canon à main ; le tir part du point le plus en avant | milieu du boîtier |
+| `gantelet.glb` | main et avant-bras | la même que l'arme |
+| `goule.glb`, `brute.glb` | démons au sol (environ 1,7 m et 2,8 m) | entre les pieds |
+| `oeil.glb` | cible et démon volant ; l'iris (lumineux) est teinté par le jeu | centre |
+| `ame.glb` | âme qui soigne ; teintée en rouge par le jeu | centre |
+| `caisse.glb` | caisse de 1,6 m | centre |
+| `rempart.glb`, `brasero.glb`, `tremplin.glb`, `reliquaire.glb`, `epee.glb` | décor | comme l'original |
+
+À savoir :
+- **Sens** : 1 unité = 1 m, et l'avant est vers **+Y** dans Blender (vers -Y pour l'œil et le reliquaire).
+- **Couleurs** : le « Base Color » du matériau, les couleurs de sommets ou une texture. Il y a une seule
+  couleur par face : une palette rend bien, une texture détaillée non.
+- **Lumière** : un matériau avec une « Emission » brille dans le noir (yeux, runes).
+- **Faces invisibles** : elles sont à l'envers. En mode édition : tout sélectionner, puis Maj+N.
+- **Squelette** : le modèle est figé, les animations ne sont pas lues. Pour garder la pose, décoche
+  « Use Rest Position Armature » à l'export.
+- La zone où l'on touche les démons ne change pas avec leur modèle.
+- La compression Draco n'est pas prise en charge (elle est désactivée par défaut).
+
+Les fichiers de `game/assets/models/` sont intégrés à l'exécutable à la compilation : rien à livrer
+à côté. Avec le jeu installé, on peut aussi poser des `.glb` dans `%APPDATA%\FastFPS\models`
+(Windows) ou `~/Library/Application Support/FastFPS/models` (macOS).
 
 ## Mécaniques de déplacement
 
@@ -177,7 +220,7 @@ un son à gauche s'entend à gauche et s'atténue avec la distance. L'ambiance d
 Les bruitages viennent des packs **Kenney** (Sci-fi Sounds, Interface Sounds, RPG Audio —
 [kenney.nl](https://www.kenney.nl), licence **CC0**, domaine public). Ils sont dans
 `game/assets/sounds/` et intégrés dans l'exécutable : rien à livrer à côté.
-Menu **Crédits** : la liste complète (wgpu / winit / glam, cpal / lewton, Kenney).
+Menu **Crédits** : la liste complète (wgpu / winit / glam / gltf, cpal / lewton, Kenney).
 
 ## Ce que fait le moteur
 
@@ -201,6 +244,9 @@ Menu **Crédits** : la liste complète (wgpu / winit / glam, cpal / lewton, Kenn
 
 **Meshes** (`mesh.rs`) — `cuboid`, `plane`, `ramp`, `icosphere`, `cylinder`, `cone`, `terrain`
 (à partir d'une fonction de hauteur), `jittered` (rochers), `MeshBuilder` pour composer des modèles.
+
+**Modèles** (`model.rs`) — lecture et écriture de `.glb` (glTF 2.0) : matériaux, couleurs de sommets,
+textures, émission, squelette figé dans sa pose.
 
 **Physique** (`physics.rs`)
 - `CollisionWorld` : colliders en triangles (le mesh visuel sert de collision), grille
@@ -244,7 +290,7 @@ fn main() {
 
 ## Pistes pour la suite
 
-Ombres (shadow map du soleil), chargement de modèles `.glb` (Blender → glTF), escaliers
+Ombres (shadow map du soleil), animations des modèles, escaliers
 (step-up), musique, nouvelles armes, support manette.
 
 ## Captures automatiques (développement)

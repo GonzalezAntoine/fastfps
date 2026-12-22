@@ -27,3 +27,6 @@ rustc-ice-*.txt
 /dist
 *.bmp
 settings.cfg
+
+# Modèles d'origine exportés pour Blender (régénérables)
+/modeles-origine
